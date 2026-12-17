@@ -191,6 +191,32 @@ describe('sentryExtension', () => {
     expect(await handler!({ toolName: 'read', input: { path: 'parser.py' } }, ctx)).toEqual({});
   });
 
+  it('sends each file tool, with its input', async () => {
+    const service = await fakeService(json(200, { decision: 'allow', reason: 'ok' }));
+    const handler = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url) }),
+    );
+    const calls: Array<[string, unknown]> = [
+      ['edit', { path: 'parser.py', edits: [{ oldText: 'a', newText: 'b' }] }],
+      ['grep', { pattern: 'TOKEN', glob: '*.py' }],
+      ['find', { pattern: '**/*.py' }],
+      ['ls', {}],
+    ];
+    for (const [toolName, input] of calls) {
+      expect(await handler!({ toolName, input }, ctx)).toEqual({});
+    }
+    expect(service.seen.map((s) => (s.body as { tool: string; input: unknown }).tool)).toEqual([
+      'edit',
+      'grep',
+      'find',
+      'ls',
+    ]);
+    expect((service.seen[1]!.body as { input: unknown }).input).toEqual({
+      pattern: 'TOKEN',
+      glob: '*.py',
+    });
+  });
+
   it('does not ask about a tool it does not decide', async () => {
     const service = await fakeService(json(200, { decision: 'deny', reason: 'no' }));
     const handler = register(

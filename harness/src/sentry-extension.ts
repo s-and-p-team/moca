@@ -21,7 +21,15 @@ import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
  */
 
 /** The tools Sentry decides; a call of any other tool runs as before. */
-export const SENTRY_TOOLS: ReadonlySet<string> = new Set(['read', 'write', 'bash']);
+export const SENTRY_TOOLS: ReadonlySet<string> = new Set([
+  'read',
+  'write',
+  'edit',
+  'grep',
+  'find',
+  'ls',
+  'bash',
+]);
 
 /** The reason of a call that Sentry could not decide. */
 export const UNDECIDED = 'Sentry could not decide on this call, so it is refused.';
