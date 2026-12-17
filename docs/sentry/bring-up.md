@@ -46,6 +46,13 @@ env -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL -u ANTHRO
 docker compose ps    # redis, sandbox, sandbox-relay, supervisor: Up
 ```
 
+Pass both `-f` files to every `docker compose` command that creates or
+recreates a container (`up`, `up --force-recreate`), not only the first
+build. Without `docker-compose.build.yml`, Compose falls back to the
+published `ghcr.io/rossoctl/moca:latest`, which has none of this branch's
+changes. `docker compose ps --format '{{.Service}} {{.Image}}'` shows which
+image runs: `supervisor` and `sandbox-relay` must show `dev.local/moca:compose`.
+
 The first build takes several minutes. It builds `dev.local/moca:compose`
 (with the pi fork) and `dev.local/remote-worker:compose`.
 
@@ -69,6 +76,21 @@ sandbox, not in the worker.
   `docker compose exec supervisor env | grep ^ANTHROPIC_ | cut -d= -f1`
   that only `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` are set, and
   restart as in step 3.
+
+## Sentry's check of each tool call
+
+`harness/src/sentry-extension.ts` asks Sentry's policy service before each
+`read`. It is off unless `SH_SENTRY_URL` is set (a blank value is off too).
+To turn it on, add to `.env` and recreate the supervisor (step 3):
+
+| Name | Value |
+|---|---|
+| `SH_SENTRY_URL` | the service, e.g. `http://host.containers.internal:8765` for one on the host (podman) |
+| `SH_SENTRY_TOKEN` | the service's bearer token |
+| `SH_SENTRY_TIMEOUT_MS` | optional; default `50000` |
+
+Sentry fails closed: a call that the service does not allow, or cannot
+decide, is refused, and the reason goes to the model as the tool's error.
 
 ## Stop
 

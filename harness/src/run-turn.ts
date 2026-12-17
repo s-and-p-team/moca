@@ -42,6 +42,7 @@ import { budgetVoterExtension, branchSpend, resolveBudgetLimit } from './budget-
 import { AMBIENT_KEY_SENTINEL } from './ambient-sentinel.js';
 import { toolChoiceExtension } from './tool-choice-extension.js';
 import { promptCacheExtension } from './prompt-cache-extension.js';
+import { sentryExtension } from './sentry-extension.js';
 // Type-only import (erased at compile time) so it is safe against the run-leaf↔run-turn value
 // cycle: run-leaf.ts imports values from run-turn.js, but a `import type` adds no runtime edge.
 import type { LeafUsage } from './run-leaf.js';
@@ -1622,6 +1623,9 @@ async function executeTurnCore(
     // live frames; absent ⇒ /turn behaves exactly as today.
     extensionFactories.push(sseExtension(input.onEvent));
   }
+  // SH_SENTRY_URL: Sentry's check of each tool call (off when unset). LAST, so the input it checks
+  // is the input that runs: a later `tool_call` handler could still change it.
+  extensionFactories.push(sentryExtension({ cwd: sandbox ? sandbox.podCwd : cwd }));
 
   const { settingsManager, loaderOptions } = turnLoaderInputs({
     config,

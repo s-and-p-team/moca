@@ -114,6 +114,12 @@ services:
       SH_MODEL_BASE_URL:
       SH_MODEL_AUTH:
       SH_MODEL_CUSTOM:
+      # Sentry's check of each tool call (harness/src/sentry-extension.ts), passed only when .env
+      # sets them; with SH_SENTRY_URL unset the check is off. A service on the host is reached at
+      # http://host.containers.internal:<port> (podman) or http://host.docker.internal:<port>.
+      SH_SENTRY_URL:
+      SH_SENTRY_TOKEN:
+      SH_SENTRY_TIMEOUT_MS:
       # MU1 caller authentication (#348). The supervisor verifies session tokens locally against the
       # control plane's PUBLIC keys and swaps them for the caller's credential over the exchange hop.
       # A present-but-invalid token is refused even with SH_REQUIRE_AUTH=false (turn-auth.ts), so
