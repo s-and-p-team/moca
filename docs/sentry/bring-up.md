@@ -81,7 +81,8 @@ sandbox, not in the worker.
 
 `harness/src/sentry-extension.ts` sends each user turn to Sentry's policy
 service, which infers the task's policy from them, and asks the service
-before each `read` and `write`. It is off unless `SH_SENTRY_URL` is set (a blank value is off too).
+before each call of a file tool (`read`, `write`, `edit`, `grep`, `find`,
+`ls`). It is off unless `SH_SENTRY_URL` is set (a blank value is off too).
 To turn it on, add to `.env` and recreate the supervisor (step 3):
 
 | Name | Value |
