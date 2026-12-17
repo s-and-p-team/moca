@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   askSentry,
   readSentrySettings,
+  sendTurn,
   sentryExtension,
   SENTRY_TOOLS,
   UNDECIDED,
@@ -59,17 +60,21 @@ const settings = (url: string, timeoutMs = 3_600_000): SentrySettings => ({
   timeoutMs,
 });
 
-type Handler = (event: { toolName: string; input: unknown }, ctx: unknown) => Promise<unknown>;
+type Handler = (
+  event: { toolName: string; input: unknown; toolCallId?: string },
+  ctx: unknown,
+) => Promise<unknown>;
+type TurnHandler = (event: { prompt: string }, ctx: unknown) => Promise<unknown>;
+
+function handlers(factory: ReturnType<typeof sentryExtension>): Map<string, unknown> {
+  const registered = new Map<string, unknown>();
+  const pi = { on: (event: string, h: unknown) => registered.set(event, h) };
+  (factory as (pi: unknown) => void)(pi);
+  return registered;
+}
 
 function register(factory: ReturnType<typeof sentryExtension>): Handler | undefined {
-  let handler: Handler | undefined;
-  const pi = {
-    on: (event: string, h: Handler) => {
-      if (event === 'tool_call') handler = h;
-    },
-  };
-  (factory as (pi: unknown) => void)(pi);
-  return handler;
+  return handlers(factory).get('tool_call') as Handler | undefined;
 }
 
 const ctx = { sessionManager: { getSessionId: () => 'sess-1' } };
@@ -105,7 +110,41 @@ describe('readSentrySettings', () => {
 
 describe('sentryExtension', () => {
   it('registers nothing when off, so Moca behaves as upstream', () => {
-    expect(register(sentryExtension({ cwd: '/workspace', settings: null }))).toBeUndefined();
+    expect(handlers(sentryExtension({ cwd: '/workspace', settings: null })).size).toBe(0);
+  });
+
+  it('sends each user turn with the session id and the sandbox cwd before the agent starts', async () => {
+    const service = await fakeService(json(202, { intent_version: 1 }));
+    const onTurn = handlers(
+      sentryExtension({ cwd: '/workspace/sess-1', settings: settings(service.url) }),
+    ).get('before_agent_start') as TurnHandler;
+    expect(await onTurn({ prompt: 'Fix the failing test in parser.py' }, ctx)).toBeUndefined();
+    expect(service.seen).toEqual([
+      {
+        method: 'POST',
+        url: '/v1/turns',
+        auth: 'Bearer tok',
+        body: {
+          session_id: 'sess-1',
+          prompt: 'Fix the failing test in parser.py',
+          cwd: '/workspace/sess-1',
+        },
+      },
+    ]);
+  });
+
+  it('decides a write, with the tool call id', async () => {
+    const reason = 'Sentry: this write of /workspace/README.md is not part of the current task.';
+    const service = await fakeService(json(200, { decision: 'deny', reason }));
+    const handler = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url) }),
+    );
+    const input = { path: 'README.md', content: 'x' };
+    expect(await handler!({ toolName: 'write', input, toolCallId: 'call-7' }, ctx)).toEqual({
+      block: true,
+      reason,
+    });
+    expect((service.seen[0]!.body as { tool_call_id?: string }).tool_call_id).toBe('call-7');
   });
 
   it('sends a read with the session id, input and sandbox cwd, and blocks a deny with its reason', async () => {
@@ -148,6 +187,23 @@ describe('sentryExtension', () => {
     expect(SENTRY_TOOLS.has('bash')).toBe(false);
     expect(await handler!({ toolName: 'bash', input: { command: 'ls' } }, ctx)).toEqual({});
     expect(service.seen).toEqual([]);
+  });
+});
+
+describe('sendTurn', () => {
+  const turn = { sessionId: 's', prompt: 'p', cwd: '/workspace' };
+
+  it('is true when the service takes the turn', async () => {
+    const service = await fakeService(json(202, { intent_version: 1 }));
+    expect(await sendTurn(settings(service.url), turn)).toBe(true);
+  });
+
+  it('is false, and does not throw, on an HTTP error or no service', async () => {
+    const service = await fakeService(json(400, { error: 'bad' }));
+    expect(await sendTurn(settings(service.url), turn)).toBe(false);
+    const closed = servers.pop()!;
+    await new Promise<void>((resolve) => closed.close(() => resolve()));
+    expect(await sendTurn(settings(service.url), turn)).toBe(false);
   });
 });
 

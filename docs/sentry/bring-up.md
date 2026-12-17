@@ -79,8 +79,9 @@ sandbox, not in the worker.
 
 ## Sentry's check of each tool call
 
-`harness/src/sentry-extension.ts` asks Sentry's policy service before each
-`read`. It is off unless `SH_SENTRY_URL` is set (a blank value is off too).
+`harness/src/sentry-extension.ts` sends each user turn to Sentry's policy
+service, which infers the task's policy from them, and asks the service
+before each `read` and `write`. It is off unless `SH_SENTRY_URL` is set (a blank value is off too).
 To turn it on, add to `.env` and recreate the supervisor (step 3):
 
 | Name | Value |

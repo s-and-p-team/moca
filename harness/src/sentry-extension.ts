@@ -4,7 +4,11 @@ import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
  * Sentry's check of each tool call, before the call goes to the sandbox.
  *
  * Off unless SH_SENTRY_URL is set: with it unset this registers nothing, so Moca behaves as
- * upstream. On, each call of a tool in SENTRY_TOOLS is sent to Sentry's policy service
+ * upstream. On, each user turn is sent to Sentry's policy service (`POST <SH_SENTRY_URL>/v1/turns`)
+ * before the agent starts on it, with the session id: the service infers the task's policy from
+ * the turns. A turn the service did not take is logged, not retried: the session then has no
+ * grant for it, so its calls are refused (Sentry fails closed). Each call of a tool in
+ * SENTRY_TOOLS is sent to the service
  * (`POST <SH_SENTRY_URL>/v1/decide`, bearer SH_SENTRY_TOKEN) with the session id, the tool, its
  * input and the sandbox's working directory. An allow runs the call. Any other answer blocks it,
  * and the reason goes to the model as the tool's error: a deny gives the service's reason; no
@@ -17,7 +21,7 @@ import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
  */
 
 /** The tools Sentry decides; a call of any other tool runs as before. */
-export const SENTRY_TOOLS: ReadonlySet<string> = new Set(['read']);
+export const SENTRY_TOOLS: ReadonlySet<string> = new Set(['read', 'write']);
 
 /** The reason of a call that Sentry could not decide. */
 export const UNDECIDED = 'Sentry could not decide on this call, so it is refused.';
@@ -50,7 +54,7 @@ type Decision = { block: true; reason: string } | Record<string, never>;
 /** Sentry's decision on one call: `{}` runs it, `{block, reason}` refuses it. Never throws. */
 export async function askSentry(
   settings: SentrySettings,
-  call: { sessionId: string; tool: string; input: unknown; cwd: string },
+  call: { sessionId: string; tool: string; toolCallId?: string; input: unknown; cwd: string },
   fetchImpl: typeof fetch = fetch,
 ): Promise<Decision> {
   try {
@@ -62,6 +66,7 @@ export async function askSentry(
         tool: call.tool,
         input: call.input,
         cwd: call.cwd,
+        ...(call.toolCallId ? { tool_call_id: call.toolCallId } : {}),
       }),
       signal: AbortSignal.timeout(settings.timeoutMs),
     });
@@ -82,6 +87,27 @@ export async function askSentry(
   }
 }
 
+/** Send one user turn to the service. Never throws: a turn it did not take is logged. */
+export async function sendTurn(
+  settings: SentrySettings,
+  turn: { sessionId: string; prompt: string; cwd: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  try {
+    const response = await fetchImpl(`${settings.url}/v1/turns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${settings.token}` },
+      body: JSON.stringify({ session_id: turn.sessionId, prompt: turn.prompt, cwd: turn.cwd }),
+      signal: AbortSignal.timeout(settings.timeoutMs),
+    });
+    if (response.status === 202) return true;
+    console.error(`[sentry] turn: HTTP ${response.status}; the session has no grant for it`);
+  } catch (error) {
+    console.error(`[sentry] turn: ${(error as Error).name}; the session has no grant for it`);
+  }
+  return false;
+}
+
 /** The extension; `cwd` is the working directory the tools run in (the sandbox's). */
 export function sentryExtension(opts: {
   cwd: string;
@@ -92,6 +118,14 @@ export function sentryExtension(opts: {
   const settings = opts.settings === undefined ? readSentrySettings() : opts.settings;
   return (pi) => {
     if (!settings) return;
+    pi.on('before_agent_start', async (event, ctx) => {
+      await sendTurn(
+        settings,
+        { sessionId: ctx.sessionManager.getSessionId(), prompt: event.prompt, cwd: opts.cwd },
+        opts.fetchImpl,
+      );
+      return undefined;
+    });
     pi.on('tool_call', async (event, ctx) => {
       if (!SENTRY_TOOLS.has(event.toolName)) return {};
       return askSentry(
@@ -99,6 +133,7 @@ export function sentryExtension(opts: {
         {
           sessionId: ctx.sessionManager.getSessionId(),
           tool: event.toolName,
+          toolCallId: event.toolCallId,
           input: event.input,
           cwd: opts.cwd,
         },
