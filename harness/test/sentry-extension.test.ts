@@ -133,6 +133,18 @@ describe('sentryExtension', () => {
     ]);
   });
 
+  it('decides a bash command', async () => {
+    const reason =
+      "Sentry: the org policy forbids this bash of cat .env (org text: 'Never read .env files.')";
+    const service = await fakeService(json(200, { decision: 'deny', reason }));
+    const handler = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url) }),
+    );
+    const result = await handler!({ toolName: 'bash', input: { command: 'cat .env' } }, ctx);
+    expect(result).toEqual({ block: true, reason });
+    expect(service.seen[0]!.body).toMatchObject({ tool: 'bash', input: { command: 'cat .env' } });
+  });
+
   it('decides a write, with the tool call id', async () => {
     const reason = 'Sentry: this write of /workspace/README.md is not part of the current task.';
     const service = await fakeService(json(200, { decision: 'deny', reason }));
@@ -184,8 +196,10 @@ describe('sentryExtension', () => {
     const handler = register(
       sentryExtension({ cwd: '/workspace', settings: settings(service.url) }),
     );
-    expect(SENTRY_TOOLS.has('bash')).toBe(false);
-    expect(await handler!({ toolName: 'bash', input: { command: 'ls' } }, ctx)).toEqual({});
+    expect(SENTRY_TOOLS.has('request_approval')).toBe(false);
+    expect(
+      await handler!({ toolName: 'request_approval', input: { summary: 'ok?' } }, ctx),
+    ).toEqual({});
     expect(service.seen).toEqual([]);
   });
 });
