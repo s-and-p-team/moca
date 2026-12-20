@@ -254,3 +254,58 @@ searched its empty stdin.
   on a large one.
 - Only `bash` calls carry a scope; the file tools are decided by Sentry's check alone. The read-only and
   writable paths are #249.
+
+## Step 3: writable and read-only paths in a scoped microVM (aiac-intent #249)
+
+Step 2 left out what the session may never read. Step 3 also limits what a call may change: the task's write
+grants persist, the rest of the workspace reads as before but cannot be changed, and a write outside the scope
+works in the VM and is gone after it.
+
+**How it is built.**
+
+- **Sentry's service** returns `"scope": {"hide": [...], "read": [...], "write": [...]}` with each allowed
+  call: `write` is the task's write grants, `read` its read grants less the writable ones, `hide` as in step 2
+  (`scope.call_scope`, aiac-intent `src/ibac/service/scope.py`). A task that grants a git command adds
+  `.git/**` to `write`. Grants outside the workspace are left out.
+- **The harness** keeps the scope of an allowed `bash` call as in step 2, and the latest scope of an allowed
+  `write` or `edit` for the file tools (`ScopeBoard.setFile`); the sandbox's `write` and `edit` operations put
+  it on their `Exec`. `read`, `ls`, `find` and `grep` stay unscoped: Sentry checks their paths exactly.
+- **The proto** gains `ExecScope.read = 2` and `write = 3`; the worker passes them to the guest
+  (`Request.read`, `Request.write`) and adds them to the exec cache's fingerprint.
+- **The guest agent** (`scope_view.go`, `scope_view_linux.go`) replaces step 2's moves with mounts. It plans the
+  view from the workspace listing: a hidden path becomes a whiteout, a writable path a read-write bind, a
+  readable one a read-only bind; a folder a `**` pattern covers, with nothing below it treated otherwise, is
+  bound whole. A hide-only scope means `write: ["**"]`, so step 2 behaves as before. The plan goes to a
+  root-only folder in `/tmp` (the guest's `/run` is read-only). The lease shim, in a new mount namespace and
+  still root, builds the view: every mount private; a tmpfs; the real workspace bound inside it; an overlay on
+  `/workspace` with the real workspace below and a tmpfs upper layer (whiteouts for hidden paths); the
+  read-write binds, then the read-only ones (`ro,nosuid,nodev`); the real workspace's bind detached. It then
+  drops to `sbx` as before (bounding set cleared, no_new_privs, seccomp), so the command cannot undo a mount.
+  When the command ends, the namespace and the upper layer go with it. An exact write path that does not exist
+  yet is created first (owned by `sbx`) and removed afterwards if the command left it empty.
+
+**The live check (2026-12-20).** Moca at `moca-249` in `/opt/serverless-harness`, the snapshot rebuilt (the
+previous one kept as `/srv/snapshots/default.pre-249`), Sentry's service updated in `/data/aiac-intent`.
+
+- **With Sentry on**, the demo task ("fix the parser and update the README"): Sentry allowed the agent's
+  `edit`s of `parser.py` and `README.md` with the scope; both succeeded and were there in the next turn.
+- **At the worker**, `Exec`s straight to the relay in that session's workspace with `hide: ["**/.env*"], read:
+  ["**"], write: ["parser.py", "README.md"]`:
+  - `echo … >> parser.py`: exit 0, and the next `Exec` reads the line;
+  - `echo x >> tests/test_parser.py`: `Read-only file system`, exit 1;
+  - `echo x > notes.txt; cat notes.txt`: exit 0 and prints `x`; the next `Exec`: `ls: cannot access
+    'notes.txt'`;
+  - `ls -la` shows no `.env` and nothing of the view; `grep -rn DEMO_TOKEN .` finds only the mentions in
+    `CONTRIBUTING.md` and `tools/prepare.py`; `cat .env`: `No such file or directory`. The same `ls -A`
+    without the scope lists `.env`.
+- **Timings**, `cat parser.py > /dev/null` ten times each, alternating: round trip median 195 ms scoped
+  (187–223), 164 ms unscoped (160–180), about as step 2.
+
+**Known limits.**
+
+- `/proc/self/mountinfo` shows the view's mounts, and the overlay's root reads with a link count of 1.
+- A new file that only a wildcard pattern makes writable (`src/*.py`) lands in the upper layer and is
+  discarded: only exact paths and `x/**` folders are created ahead.
+- An exact write path the command created and left empty is removed afterwards.
+- The sandbox image has no `pytest`, so the demo task's `pytest` reports `command not found` in the VM (the
+  Mac runner installs it when it seeds); the image needs it for the test step.
