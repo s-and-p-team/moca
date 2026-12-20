@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   askSentry,
   readSentrySettings,
+  ScopeBoard,
   sendTurn,
   sentryExtension,
   SENTRY_TOOLS,
@@ -308,5 +309,66 @@ describe('askSentry fails closed', () => {
       block: true,
       reason: UNDECIDED,
     });
+  });
+});
+
+describe('scopes (aiac-intent #248)', () => {
+  it("puts an allowed bash call's scope on the board, under the model's command", async () => {
+    const service = await fakeService(
+      json(200, { decision: 'allow', reason: 'ok', scope: { hide: ['**/.env*'] } }),
+    );
+    const scopes = new ScopeBoard();
+    const handler = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+    );
+    expect(await handler!({ toolName: 'bash', input: { command: 'pytest -q' } }, ctx)).toEqual({});
+    expect(scopes.take('pytest -q')).toEqual({ hide: ['**/.env*'] });
+    expect(scopes.take('pytest -q')).toBeUndefined(); // Taken once.
+  });
+
+  it('adds nothing for an allow with no scope, or for a tool that is not bash', async () => {
+    const service = await fakeService(
+      json(200, { decision: 'allow', reason: 'ok', scope: { hide: ['x'] } }),
+    );
+    const scopes = new ScopeBoard();
+    const handler = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+    );
+    await handler!({ toolName: 'read', input: { path: 'a' } }, ctx);
+    expect(scopes.take('a')).toBeUndefined();
+    const none = await fakeService(json(200, { decision: 'allow', reason: 'ok' }));
+    const h2 = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(none.url), scopes }),
+    );
+    await h2!({ toolName: 'bash', input: { command: 'ls' } }, ctx);
+    expect(scopes.take('ls')).toBeUndefined();
+  });
+
+  it('refuses an allow whose scope is malformed (fails closed)', async () => {
+    for (const scope of [{}, { hide: 'x' }, { hide: [1] }, { hide: [''] }, null]) {
+      const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', scope }));
+      expect(
+        await askSentry(settings(service.url), {
+          sessionId: 's',
+          tool: 'bash',
+          input: {},
+          cwd: '/w',
+        }),
+      ).toEqual({
+        block: true,
+        reason: UNDECIDED,
+      });
+    }
+  });
+
+  it('gives each run of the same command its own scope, in order', () => {
+    const scopes = new ScopeBoard();
+    scopes.set('ls', { hide: ['a'] });
+    scopes.set('ls', { hide: ['b'] });
+    expect([scopes.take('ls'), scopes.take('ls'), scopes.take('ls')]).toEqual([
+      { hide: ['a'] },
+      { hide: ['b'] },
+      undefined,
+    ]);
   });
 });

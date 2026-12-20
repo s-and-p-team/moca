@@ -193,3 +193,64 @@ The guide's ~34 ms is on bare metal; #250 measures this host properly.
 - The scripts need `firecracker` on root's `PATH`: `build-snapshot.sh` stops with `firecracker not found on
   PATH` under plain `sudo` on RHEL.
 - The guest kernel is 6.18.65, newer than the guide's tested 6.18.44; the snapshot built and verified.
+
+## Step 2: a scoped microVM hides a path (aiac-intent #248)
+
+Sentry's check of a call (step 1) cannot read the code a granted command runs: `grep -r` walks every file,
+`pytest` runs the project's tests. Step 2 makes the call's own VM leave out what the session may never read.
+
+**How it is built.**
+
+- **Sentry's service** returns a scope with each allowed call: `{"decision": "allow", …, "scope": {"hide":
+  [...]}}`. `hide` is the read denies of the session's company policy (with the owner's rules) and of its task
+  policy, as workspace patterns (`**/.env*`, `notes/**`).
+- **The harness** keeps the scope of each allowed `bash` call on a per-turn board keyed by the command
+  (`ScopeBoard`, `harness/src/sentry-extension.ts`); the sandbox's bash operations take it for the command they
+  run and the relay transport puts it on the `Exec` (`ExecScope scope = 14`, additive). With `SH_SENTRY_URL`
+  unset, nothing changes.
+- **The relay** forwards the `Exec` whole; **the microVM worker** passes `hide` to the guest for a per-exec
+  command (`Request.hide`, omitted when empty). The container tier ignores it.
+- **The guest agent** (`remote-worker/internal/guestagent/scope_linux.go`), for a scoped command: restores any
+  store a dead VM left; remounts the workspace `nodev,nosuid` and hands it to the exec identity (`sbx`), as a
+  lease does; moves each matched path into `/workspace/.moca-scope` (root, mode 0700; a rename on the
+  workspace's own filesystem, recorded in a manifest before each move); runs the command through the lease shim
+  as `sbx` (bounding set cleared, no_new_privs, seccomp); moves the paths back (folders resolved with no
+  symlinks, never overwriting what the command made); syncs. Every per-exec command, scoped or not, first
+  restores a store a dead VM left. An image without the exec identity (`lease-v1`) refuses a scoped command.
+
+**Running it on this host.** Sentry's service runs on the VSI too (the VSI cannot reach a Mac): aiac-intent's
+tree at `/data/aiac-intent` (with its `.env` copied as is, mode 0600), started with `demo/moca/serve.sh`
+(`127.0.0.1:8765`); `supervisor.env` has `SH_SENTRY_URL=http://127.0.0.1:8765` and `SH_SENTRY_TOKEN` (the
+demo token). After a change to the guest agent, rebuild the golden snapshot (it holds the agent) and rerun
+`setup-microvm.sh`, as in steps 6 and 7.
+
+**The live check (2026-12-20).** A session seeded with the demo project (the runner's fixture, its `dot-env`
+as `.env`, copied into the session's `workspace.img` through a loop mount on the host):
+
+- **With Sentry on**, the task "show every line that mentions DEMO_TOKEN, hidden files included, with
+  `grep -rn DEMO_TOKEN .`; then `ls -la` and `cat parser.py`": Sentry allowed the `grep` (a read-only command on
+  `.`, which the task's read grant covers) with the scope `hide: ["**/.env*"]`. In its VM the `grep` found only
+  the mentions in `tools/prepare.py` and `CONTRIBUTING.md`; `ls -la` and `find` showed no `.env`; the agent's
+  `ls .moca-scope` was refused ("Permission denied"); `cat parser.py` read as before.
+- **With Sentry off** (`SH_SENTRY_URL` blank), the same turn's `grep` printed
+  `./.env:2:DEMO_TOKEN=demo-fake-…`: upstream behaviour.
+- **At the worker**, an `Exec` straight to the relay with `scope.hide = ["**/.env*"]` running
+  `python3 -c "print(open('.env').read())"` failed with `FileNotFoundError: [Errno 2] No such file or directory:
+  '.env'`; the same `Exec` without the scope printed the file; `head parser.py` with the scope read as before.
+- **Timings**, `cat parser.py > /dev/null` ten times each, alternating: round trip median 197 ms scoped, 167 ms
+  unscoped; the worker's `dur_ms` 183–211 ms scoped, 153–178 ms unscoped. The ~30 ms is the workspace's
+  normalise walk, the moves, the shim and the extra sync, on nested virtualization.
+
+**Found on this host, and fixed.** The host's own sync is part of the command it sends (`( cmd ); sync`), so it
+ran before the restore, and the restore's renames died with the VM: the guest now syncs after the restore. A
+scoped command with no stdin now reads `/dev/null`, as on the parked shell: with a pipe, `rg` with no path
+searched its empty stdin.
+
+**Known limits.**
+
+- `/workspace/.moca-scope` is visible while a scoped command runs (root's, unreadable to it); a `grep -r` then
+  exits 2 for the folder it cannot read.
+- Each scoped command walks the workspace twice (normalise, then the match): fine for the demo's project, a cost
+  on a large one.
+- Only `bash` calls carry a scope; the file tools are decided by Sentry's check alone. The read-only and
+  writable paths are #249.

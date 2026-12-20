@@ -123,6 +123,10 @@ type Spec struct {
 	// refuses every kind but a command; vmpool.Runner forwards both to the pool.
 	Kind    string
 	Process ProcessArgs
+	// Hide is Exec.scope.hide (aiac-intent #248): glob patterns, relative to the workspace root, of the paths
+	// the command's view of the workspace leaves out. vmpool.Runner forwards it for a per-exec command; BashRunner
+	// (the container tier) ignores it.
+	Hide []string
 }
 
 // The Exec kinds as Spec.Kind spells them: the guest protocol's names

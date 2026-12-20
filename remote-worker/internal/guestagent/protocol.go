@@ -71,6 +71,10 @@ type Request struct {
 	// Lease marks a request that keeps the VM for a later command rather than
 	// ending it. omitempty: a request without it stays byte-identical to today's.
 	Lease bool `json:"lease,omitempty"`
+	// Hide is the call's scope (aiac-intent #248): glob patterns, relative to the workspace root, of the paths
+	// the command's view of the workspace leaves out (scope.go). omitempty, so an unscoped request is
+	// byte-identical to today's. Honoured for a per-exec command only.
+	Hide []string `json:"hide,omitempty"`
 	// NormaliseWorkspace asks the guest to normalise the workspace before the
 	// command runs. omitempty for the same compatibility reason as Lease.
 	NormaliseWorkspace bool `json:"normalise_workspace,omitempty"`

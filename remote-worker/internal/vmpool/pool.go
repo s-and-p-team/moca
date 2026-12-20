@@ -44,6 +44,11 @@ type Exec struct {
 	// for process_start the command stays in Command.
 	Kind    ExecKind
 	Process ProcessArgs
+
+	// Hide is the scope's patterns (aiac-intent #248), forwarded to the guest for a per-exec command, which
+	// leaves those paths out of the command's view of the workspace. A lease ignores it: one VM serves many
+	// Execs, and a scope is one call's.
+	Hide []string
 }
 
 // ExecKind is an Exec's kind, in the guest protocol's spelling (guestagent.RequestKind*).
@@ -640,6 +645,7 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 		TimeoutS:  timeoutS,
 		Streaming: e.Streaming,
 		CapBytes:  OutputCapBytes,
+		Hide:      e.Hide,
 	}, out)
 	if ph != nil {
 		ph.Run = p.clk.Now().Sub(t0)

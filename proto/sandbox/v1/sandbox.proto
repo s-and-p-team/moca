@@ -113,6 +113,12 @@ message Exec {
   // its own drop is off. Set by the relay from the token, as idle_timeout_s is, and zeroed on
   // the harness path.
   uint32      cache_drop_after_s = 13;
+
+  // The call's scope (Sentry on Moca, aiac-intent #248), ADDITIVE. What the command's sandbox leaves out of the
+  // workspace: an authority that decided the call (Sentry's policy service, through the harness) names it, so that
+  // code the authority could not read still cannot reach what the session may never read. Absent (or empty) means
+  // today's whole workspace. The microVM tier honours it for a per-exec command; the container tier ignores it.
+  ExecScope   scope          = 14;
 }
 
 // What an Exec asks the worker to do. COMMAND (0) is the default, so an Exec from a client
@@ -157,6 +163,12 @@ message Chunk     { uint64 req_id = 1; bytes data = 2; Stream stream = 3; }   //
 // that never sets it reads as false, which is proto3's default and the old
 // behaviour; only a worker that drops stdout is obliged to set it.
 //
+// The scope of one Exec. hide: glob patterns, relative to the workspace root (`notes/**`, `**/.env*`), of the
+// paths the command's view of the workspace leaves out. A later field may name the read-only and writable paths.
+message ExecScope {
+  repeated string hide = 1;
+}
+
 // STDOUT ONLY, deliberately. A worker may cap stderr separately, but the seam
 // returns stdout and applies its cap to stdout alone, so setting this for a cut
 // stderr would discard a valid exit_code and mark whole stdout as truncated. There

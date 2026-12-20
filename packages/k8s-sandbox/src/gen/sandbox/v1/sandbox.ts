@@ -422,6 +422,13 @@ export interface Exec {
    * the harness path.
    */
   cacheDropAfterS: number;
+  /**
+   * The call's scope (Sentry on Moca, aiac-intent #248), ADDITIVE. What the command's sandbox leaves out of the
+   * workspace: an authority that decided the call (Sentry's policy service, through the harness) names it, so that
+   * code the authority could not read still cannot reach what the session may never read. Absent (or empty) means
+   * today's whole workspace. The microVM tier honours it for a per-exec command; the container tier ignores it.
+   */
+  scope: ExecScope | undefined;
 }
 
 /**
@@ -462,6 +469,14 @@ export interface Chunk {
  * that never sets it reads as false, which is proto3's default and the old
  * behaviour; only a worker that drops stdout is obliged to set it.
  *
+ * The scope of one Exec. hide: glob patterns, relative to the workspace root (`notes/**`, `** /.env*`), of the
+ * paths the command's view of the workspace leaves out. A later field may name the read-only and writable paths.
+ */
+export interface ExecScope {
+  hide: string[];
+}
+
+/**
  * STDOUT ONLY, deliberately. A worker may cap stderr separately, but the seam
  * returns stdout and applies its cap to stdout alone, so setting this for a cut
  * stderr would discard a valid exit_code and mark whole stdout as truncated. There
@@ -1314,6 +1329,7 @@ function createBaseExec(): Exec {
     kind: 0,
     process: undefined,
     cacheDropAfterS: 0,
+    scope: undefined,
   };
 }
 
@@ -1357,6 +1373,9 @@ export const Exec: MessageFns<Exec> = {
     }
     if (message.cacheDropAfterS !== 0) {
       writer.uint32(104).uint32(message.cacheDropAfterS);
+    }
+    if (message.scope !== undefined) {
+      ExecScope.encode(message.scope, writer.uint32(114).fork()).join();
     }
     return writer;
   },
@@ -1472,6 +1491,14 @@ export const Exec: MessageFns<Exec> = {
           message.cacheDropAfterS = reader.uint32();
           continue;
         }
+        case 14: {
+          if (tag !== 114) {
+            break;
+          }
+
+          message.scope = ExecScope.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1496,6 +1523,7 @@ export const Exec: MessageFns<Exec> = {
       kind: isSet(object.kind) ? execKindFromJSON(object.kind) : 0,
       process: isSet(object.process) ? ProcessArgs.fromJSON(object.process) : undefined,
       cacheDropAfterS: isSet(object.cacheDropAfterS) ? globalThis.Number(object.cacheDropAfterS) : 0,
+      scope: isSet(object.scope) ? ExecScope.fromJSON(object.scope) : undefined,
     };
   },
 
@@ -1540,6 +1568,9 @@ export const Exec: MessageFns<Exec> = {
     if (message.cacheDropAfterS !== 0) {
       obj.cacheDropAfterS = Math.round(message.cacheDropAfterS);
     }
+    if (message.scope !== undefined) {
+      obj.scope = ExecScope.toJSON(message.scope);
+    }
     return obj;
   },
 
@@ -1563,6 +1594,9 @@ export const Exec: MessageFns<Exec> = {
       ? ProcessArgs.fromPartial(object.process)
       : undefined;
     message.cacheDropAfterS = object.cacheDropAfterS ?? 0;
+    message.scope = (object.scope !== undefined && object.scope !== null)
+      ? ExecScope.fromPartial(object.scope)
+      : undefined;
     return message;
   },
 };
@@ -1837,6 +1871,64 @@ export const Chunk: MessageFns<Chunk> = {
     message.reqId = object.reqId ?? 0;
     message.data = object.data ?? new Uint8Array(0);
     message.stream = object.stream ?? 0;
+    return message;
+  },
+};
+
+function createBaseExecScope(): ExecScope {
+  return { hide: [] };
+}
+
+export const ExecScope: MessageFns<ExecScope> = {
+  encode(message: ExecScope, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    for (const v of message.hide) {
+      writer.uint32(10).string(v!);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ExecScope {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseExecScope();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.hide.push(reader.string());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): ExecScope {
+    return { hide: globalThis.Array.isArray(object?.hide) ? object.hide.map((e: any) => globalThis.String(e)) : [] };
+  },
+
+  toJSON(message: ExecScope): unknown {
+    const obj: any = {};
+    if (message.hide?.length) {
+      obj.hide = message.hide;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<ExecScope>, I>>(base?: I): ExecScope {
+    return ExecScope.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<ExecScope>, I>>(object: I): ExecScope {
+    const message = createBaseExecScope();
+    message.hide = object.hide?.map((e) => e) || [];
     return message;
   },
 };

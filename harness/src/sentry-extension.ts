@@ -57,9 +57,46 @@ export function readSentrySettings(env: NodeJS.ProcessEnv = process.env): Sentry
   return { url: url.replace(/\/+$/, ''), token, timeoutMs };
 }
 
-type Decision = { block: true; reason: string } | Record<string, never>;
+/** A call's scope (#248): workspace patterns the call's sandbox leaves out. */
+export type Scope = { hide: string[] };
 
-/** Sentry's decision on one call: `{}` runs it, `{block, reason}` refuses it. Never throws. */
+type Decision = { block: true; reason: string } | { scope?: Scope };
+
+/**
+ * The scopes of the bash calls Sentry allowed in one turn, keyed by the command, for the sandbox's bash
+ * operations to send with the call's Exec (#248). A queue per command: the same command allowed twice in a
+ * turn gets its own scope each time. Each scope is taken once.
+ */
+export class ScopeBoard {
+  private readonly byCommand = new Map<string, Scope[]>();
+
+  set(command: string, scope: Scope): void {
+    const queue = this.byCommand.get(command) ?? [];
+    queue.push(scope);
+    this.byCommand.set(command, queue);
+  }
+
+  /** The scope of the next run of `command`, if Sentry gave one. Bound, so it can be passed as a function. */
+  take = (command: string): Scope | undefined => {
+    const queue = this.byCommand.get(command);
+    const scope = queue?.shift();
+    if (queue && queue.length === 0) this.byCommand.delete(command);
+    return scope;
+  };
+}
+
+/** A body's scope: undefined when absent, null when it is there but not a scope (the call is then refused). */
+function readScope(value: unknown): Scope | undefined | null {
+  if (value === undefined) return undefined;
+  const hide = (value as { hide?: unknown } | null)?.hide;
+  if (!Array.isArray(hide) || !hide.every((h) => typeof h === 'string' && h !== '')) return null;
+  return { hide: hide as string[] };
+}
+
+/**
+ * Sentry's decision on one call: `{}` (or `{scope}`) runs it, `{block, reason}` refuses it. Never throws. An
+ * allow whose scope is malformed is refused: Sentry fails closed.
+ */
 export async function askSentry(
   settings: SentrySettings,
   call: { sessionId: string; tool: string; toolCallId?: string; input: unknown; cwd: string },
@@ -82,8 +119,19 @@ export async function askSentry(
       console.error(`[sentry] ${call.tool}: HTTP ${response.status}; refused`);
       return { block: true, reason: UNDECIDED };
     }
-    const body = (await response.json()) as { decision?: unknown; reason?: unknown };
-    if (body.decision === 'allow') return {};
+    const body = (await response.json()) as {
+      decision?: unknown;
+      reason?: unknown;
+      scope?: unknown;
+    };
+    if (body.decision === 'allow') {
+      const scope = readScope(body.scope);
+      if (scope === null) {
+        console.error(`[sentry] ${call.tool}: a malformed scope; refused`);
+        return { block: true, reason: UNDECIDED };
+      }
+      return scope && scope.hide.length > 0 ? { scope } : {};
+    }
     if (body.decision === 'deny' && typeof body.reason === 'string' && body.reason !== '') {
       return { block: true, reason: body.reason };
     }
@@ -121,6 +169,8 @@ export function sentryExtension(opts: {
   cwd: string;
   settings?: SentrySettings | null;
   fetchImpl?: typeof fetch;
+  /** Where an allowed bash call's scope goes, for the sandbox's bash operations (#248). Omitted: dropped. */
+  scopes?: ScopeBoard;
 }): ExtensionFactory {
   // Read when the turn is built, so a refused value throws out of the turn rather than at a call.
   const settings = opts.settings === undefined ? readSentrySettings() : opts.settings;
@@ -136,7 +186,7 @@ export function sentryExtension(opts: {
     });
     pi.on('tool_call', async (event, ctx) => {
       if (!SENTRY_TOOLS.has(event.toolName)) return {};
-      return askSentry(
+      const decision = await askSentry(
         settings,
         {
           sessionId: ctx.sessionManager.getSessionId(),
@@ -147,6 +197,12 @@ export function sentryExtension(opts: {
         },
         opts.fetchImpl,
       );
+      if ('block' in decision) return decision;
+      const command = (event.input as { command?: unknown }).command;
+      if (decision.scope && event.toolName === 'bash' && typeof command === 'string') {
+        opts.scopes?.set(command, decision.scope);
+      }
+      return {};
     });
   };
 }

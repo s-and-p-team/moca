@@ -43,6 +43,12 @@ export type ExecInPod = (
     onData?: (chunk: Buffer) => void;
     signal?: AbortSignal;
     timeout?: number; // seconds
+    /**
+     * The command's scope, from the authority that decided the call (Sentry, aiac-intent #248): workspace
+     * patterns the command's sandbox leaves out. Absent: the whole workspace, as before. Only the relay
+     * transport carries it, and only the microVM tier honours it.
+     */
+    scope?: { hide: string[] };
   },
 ) => Promise<ExecResult>;
 

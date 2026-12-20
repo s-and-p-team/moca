@@ -43,6 +43,8 @@ type Command struct {
 	// Lease and NormaliseWorkspace are forwarded to the guest's Request flags.
 	Lease              bool
 	NormaliseWorkspace bool
+	// Hide is forwarded to the guest's Request (aiac-intent #248): the paths a per-exec command does not see.
+	Hide []string
 	// Kind, Process and MaxProcesses are forwarded to the guest's Request (plan 5).
 	// MaxProcesses is Config.LeaseMaxProcesses, set on process_start only.
 	Kind         ExecKind
