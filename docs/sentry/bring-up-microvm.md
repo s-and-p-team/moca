@@ -370,3 +370,76 @@ first, cold VMs and the file tools' multi-`Exec` operations).
 
 **Known limits.** Only `bash` calls are relaxed; a file tool's ask stays refused. The relaxation trusts the
 harness's `scoped` flag: a harness that sends it for a container-tier call would run unreadable code unscoped.
+
+## Cost per call: what a scoped microVM adds (aiac-intent #250)
+
+Measured on this host (nested virtualization, the microVM tier, 2026-12-20) with aiac-intent's
+`demo/moca/bench/` (`scope_workload.py`, `scope_cost.ts`, `scope_analyse.py`, `scope_ablation.ts`; how to run
+them is in its `README.md`; the raw numbers are in `~/development/sentry/dev-jobs/moca-250-bench/`).
+
+**The workload.** The scoped calls of Act 3's take 2 (`dev-jobs/moca-act3-take2`), each replayed as the harness
+sends it, straight to the relay, in a copy of the take's workspace (136 entries, 59 of them under `.git`): five
+`bash` commands that Sentry allows with a scope (`pytest -v`, `pytest -v --tb=short`,
+`find . -name "test_parser.py" -exec cat {} \;`, `python3 tools/prepare.py`, `python3 tools/format_readme.py`)
+and two `edit`s (`parser.py`, `README.md`; an edit is three Execs). The take's five other `bash` kinds
+(`ls -la *.py`, `ls -la tools/`, `cat tools/prepare.py`, `git status`, a `find | xargs grep`) are refused by
+Sentry's check, so they never get a scope. Each call ran with its scope (as Sentry returned it) and without,
+alternating, 8 rounds after a warm-up: 112 calls, 176 Execs. The worker's phase times are from
+`SH_EXEC_TIMING=1`; "start" is the guest's clock at the command's start against the host's clock at the send (in
+every Exec the guest's start fell between the host's send and receive).
+
+**Results**, after the two fixes below (ms, median / p95; added = scoped minus unscoped, paired by round):
+
+| Call | Total, scoped | Total, unscoped | Added | Added before the command starts |
+| --- | --- | --- | --- | --- |
+| `pytest -v` | 681 / 707 | 526 / 544 | 152 / 189 | 43 / 55 |
+| `pytest -v --tb=short` | 641 / 734 | 572 / 645 | 66 / 224 | 60 / 77 |
+| `find … -exec cat` | 228 / 234 | 197 / 216 | 28 / 46 | 39 / 48 |
+| `python3 tools/prepare.py` | 316 / 345 | 248 / 253 | 69 / 97 | 70 / 99 |
+| `python3 tools/format_readme.py` | 301 / 316 | 248 / 282 | 51 / 68 | 59 / 80 |
+| `edit parser.py` (3 Execs) | 566 / 577 | 518 / 560 | 40 / 82 | 39 / 77 |
+| `edit README.md` (3 Execs) | 570 / 618 | 514 / 521 | 56 / 104 | 53 / 97 |
+| **All 112 calls** | **556 / 692** | **507 / 624** | **55 / 179** | **50 / 85** |
+
+Per Exec, from the send to the command's start: 161 / 187 ms scoped, 114 / 136 ms unscoped (+47 ms median). The
+worker's phases are the same in both modes (resume 111–114 ms, mount 94–95 ms, destroy 33–34 ms); all of the
+added time is in the guest's `run` (77 ms scoped, 26 ms unscoped, median). Sentry's own check on this host, from
+the supervisor's host to its service: 4.2 ms median, 5.2 ms p95 (140 decisions).
+
+**Where the added time goes** (`scope_ablation.ts`, `true`, 20 runs each): in an empty workspace the scope adds
+about 32 ms (149 against 117 ms to the start) — the fixed cost of the view: the lease shim as a second process,
+a new mount namespace, the tmpfs, the overlay and the binds; in the bench workspace about 47 ms (163 against 116
+ms). The part that grows with the workspace (8–19 ms across the runs for 136 entries) is its two walks: the
+ownership normalisation and the listing the plan is made from. A hide-only scope costs the same as the demo's
+full one, so matching the globs is not the cost. After the command, scoped and unscoped take the same time. A
+`pytest` run is also slower inside the view (about 100 ms more for `pytest -v`): its reads go through the
+overlay, and its caches are written to the upper layer.
+
+**Two fixes found on the way** (Moca `29cbb5b2`, `15dd8817`):
+
+- **The normalisation rewrote what was already normalised.** `normaliseWorkspace` chowned and chmodded every
+  entry before every scoped Exec (an inode write each); it now writes only an entry whose owner or mode differs.
+  In the ablation the workspace-size part fell from about 19 ms to 8 ms; in the replay it shows less, because
+  each unscoped run (as root) leaves root-owned caches for the next scoped one to fix. In a Sentry-on session,
+  every `bash` call that is allowed with a scope runs scoped, so the workspace stays normalised.
+- **Every Exec of an edit was scoped.** An edit's access test and read only read the one path Sentry checked; now
+  only its write carries the scope. An edit's added cost fell from 169–180 ms to 40–56 ms; all calls, from
+  73 / 203 ms to 55 / 179 ms.
+
+**Against the targets.** #241's target, at most 5 ms median and 10 ms p95 added per call, was set for Sentry's
+check: on this host the check is 4.2 / 5.2 ms, within it. The scoped VM misses it: it adds about 55 ms median per
+call (about 47 ms per Exec), a fixed cost that no per-call check has. Moca's own figure for comparison: "On bare
+metal per-`Exec` adds about 34 ms per call" (`docs/specs/2026-11-08-sbx-lease-mode-design.md`, line 53); on this
+host an unscoped Exec takes about 180–190 ms (`dur_ms`), so nested virtualization makes an Exec about five times
+dearer, and very likely the mounts and the second process too.
+
+**Next steps**, in order:
+
+1. **Measure on bare metal**, Moca's reference host: nested virtualization makes each mount and process start a
+   trip through the outer hypervisor, so the fixed ~32 ms is likely several times what bare metal pays.
+2. **No second process.** Build the view in the guest agent itself, then start the command directly in it,
+   instead of re-executing the agent as the lease shim.
+3. **Walk the workspace once,** or not at all when it has not changed since the last Exec (a generation
+   counter in the workspace): today a scoped Exec walks it twice.
+4. **Keep the cache folders out of the overlay** (`__pycache__`, `.pytest_cache`) with a plain tmpfs, so a test
+   run does not copy them up.
