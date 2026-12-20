@@ -42,7 +42,7 @@ import { budgetVoterExtension, branchSpend, resolveBudgetLimit } from './budget-
 import { AMBIENT_KEY_SENTINEL } from './ambient-sentinel.js';
 import { toolChoiceExtension } from './tool-choice-extension.js';
 import { promptCacheExtension } from './prompt-cache-extension.js';
-import { ScopeBoard, sentryExtension } from './sentry-extension.js';
+import { ScopeBoard, scopedTier, sentryExtension } from './sentry-extension.js';
 // Type-only import (erased at compile time) so it is safe against the run-leaf↔run-turn value
 // cycle: run-leaf.ts imports values from run-turn.js, but a `import type` adds no runtime edge.
 import type { LeafUsage } from './run-leaf.js';
@@ -137,6 +137,8 @@ export interface TurnSandbox {
   podCwd: string;
   /** The sandbox's id, named in the model's prompt. */
   sandboxId?: string;
+  /** The sandbox tier the call runs on (P6.3), when known: Sentry relaxes its check for a scoped tier (#253). */
+  tier?: string;
   /**
    * The session's own workspace in this sandbox, when it has one (a non-empty `workspace_key`):
    * what the turn's workspace marker check reads and writes (#338). Absent: no check.
@@ -421,6 +423,7 @@ export async function acquireTurnSandbox(
       transport: selected.transport,
       podCwd: selected.podCwd,
       sandboxId: selected.sandboxId,
+      ...(selected.tier ? { tier: selected.tier } : {}),
       ...(selected.workspaceKey
         ? { workspace: { key: selected.workspaceKey, dir: selected.podCwd } }
         : {}),
@@ -1636,7 +1639,13 @@ async function executeTurnCore(
   }
   // SH_SENTRY_URL: Sentry's check of each tool call (off when unset). LAST, so the input it checks
   // is the input that runs: a later `tool_call` handler could still change it.
-  extensionFactories.push(sentryExtension({ cwd: sandbox ? sandbox.podCwd : cwd, scopes }));
+  extensionFactories.push(
+    sentryExtension({
+      cwd: sandbox ? sandbox.podCwd : cwd,
+      scopes,
+      scoped: scopedTier(sandbox?.tier),
+    }),
+  );
 
   const { settingsManager, loaderOptions } = turnLoaderInputs({
     config,

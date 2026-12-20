@@ -5,6 +5,7 @@ import {
   askSentry,
   readSentrySettings,
   ScopeBoard,
+  scopedTier,
   sendTurn,
   sentryExtension,
   SENTRY_TOOLS,
@@ -417,5 +418,59 @@ describe('read-only and writable scopes (aiac-intent #249)', () => {
     await handler!({ toolName: 'write', input: { path: 'parser.py', content: 'x' } }, ctx);
     expect(scopes.file()).toEqual(full);
     expect(scopes.take('parser.py')).toBeUndefined(); // Not a bash command.
+  });
+});
+
+describe('a scoped microVM tier (#253)', () => {
+  it('is the microvm tier by default, never the container tier', () => {
+    expect(scopedTier('microvm', {})).toBe(true);
+    expect(scopedTier('container', {})).toBe(false);
+    expect(scopedTier(undefined, {})).toBe(false);
+    expect(scopedTier('', {})).toBe(false);
+    expect(scopedTier('container', { SH_SENTRY_SCOPED_TIERS: 'container,microvm' })).toBe(false);
+    expect(scopedTier('fast', { SH_SENTRY_SCOPED_TIERS: 'microvm, fast' })).toBe(true);
+  });
+
+  it('sends scoped: true for a bash call on a scoped tier', async () => {
+    const service = await fakeService(
+      json(200, { decision: 'allow', reason: 'ok', scope: { hide: ['**/.env*'] } }),
+    );
+    const handler = register(
+      sentryExtension({
+        cwd: '/workspace',
+        settings: settings(service.url),
+        scopes: new ScopeBoard(),
+        scoped: true,
+      }),
+    );
+    await handler!({ toolName: 'bash', input: { command: 'python3 tools/prepare.py' } }, ctx);
+    expect((service.seen[0]!.body as { scoped?: boolean }).scoped).toBe(true);
+  });
+
+  it('does not send scoped for a file tool, off a scoped tier, or with no scope board', async () => {
+    const service = await fakeService(json(200, { decision: 'allow', reason: 'ok' }));
+    const scoped = register(
+      sentryExtension({
+        cwd: '/workspace',
+        settings: settings(service.url),
+        scopes: new ScopeBoard(),
+        scoped: true,
+      }),
+    );
+    await scoped!({ toolName: 'write', input: { path: 'a', content: 'x' } }, ctx);
+    const unscoped = register(
+      sentryExtension({
+        cwd: '/workspace',
+        settings: settings(service.url),
+        scopes: new ScopeBoard(),
+      }),
+    );
+    await unscoped!({ toolName: 'bash', input: { command: 'ls' } }, ctx);
+    const noBoard = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scoped: true }),
+    );
+    await noBoard!({ toolName: 'bash', input: { command: 'ls' } }, ctx);
+    for (const seen of service.seen)
+      expect((seen.body as { scoped?: boolean }).scoped).toBeUndefined();
   });
 });

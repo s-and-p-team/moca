@@ -31,6 +31,24 @@ export const SENTRY_TOOLS: ReadonlySet<string> = new Set([
   'bash',
 ]);
 
+/**
+ * Whether calls on the sandbox tier `tier` run in a scoped microVM (#253): the tiers of SH_SENTRY_SCOPED_TIERS
+ * (comma-separated; default `microvm`), whose worker builds each call's view from its scope. Sentry then allows a
+ * bash call it can only refuse because it cannot read the code (an interpreter, a script): the VM holds only what the
+ * task allows. The container tier ignores a scope, so it is never scoped.
+ */
+export function scopedTier(
+  tier: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!tier) return false;
+  const tiers = (env.SH_SENTRY_SCOPED_TIERS ?? 'microvm')
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => t !== '' && t !== 'container');
+  return tiers.includes(tier);
+}
+
 /** The reason of a call that Sentry could not decide. */
 export const UNDECIDED = 'Sentry could not decide on this call, so it is refused.';
 
@@ -133,7 +151,14 @@ function hasScope(scope: Scope): boolean {
  */
 export async function askSentry(
   settings: SentrySettings,
-  call: { sessionId: string; tool: string; toolCallId?: string; input: unknown; cwd: string },
+  call: {
+    sessionId: string;
+    tool: string;
+    toolCallId?: string;
+    input: unknown;
+    cwd: string;
+    scoped?: boolean;
+  },
   fetchImpl: typeof fetch = fetch,
 ): Promise<Decision> {
   try {
@@ -146,6 +171,7 @@ export async function askSentry(
         input: call.input,
         cwd: call.cwd,
         ...(call.toolCallId ? { tool_call_id: call.toolCallId } : {}),
+        ...(call.scoped ? { scoped: true } : {}),
       }),
       signal: AbortSignal.timeout(settings.timeoutMs),
     });
@@ -205,6 +231,8 @@ export function sentryExtension(opts: {
   fetchImpl?: typeof fetch;
   /** Where an allowed call's scope goes, for the sandbox's operations (#248, #249). Omitted: dropped. */
   scopes?: ScopeBoard;
+  /** The calls run in a scoped microVM (`scopedTier`), so Sentry may allow code it cannot read (#253). */
+  scoped?: boolean;
 }): ExtensionFactory {
   // Read when the turn is built, so a refused value throws out of the turn rather than at a call.
   const settings = opts.settings === undefined ? readSentrySettings() : opts.settings;
@@ -228,6 +256,8 @@ export function sentryExtension(opts: {
           toolCallId: event.toolCallId,
           input: event.input,
           cwd: opts.cwd,
+          // Only a bash call is relaxed, and only when its scope reaches the VM: the board must be there.
+          scoped: opts.scoped === true && opts.scopes !== undefined && event.toolName === 'bash',
         },
         opts.fetchImpl,
       );
