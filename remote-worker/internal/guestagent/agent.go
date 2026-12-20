@@ -362,10 +362,11 @@ func (a *Agent) ServeConn(rw io.ReadWriteCloser) error {
 		// A store a VM left when it died in a scoped command: its paths come back before any command, scoped or
 		// not, so turning the scope off never leaves them hidden (scope_linux.go). One lstat when there is none.
 		err = fmt.Errorf("guest-agent: scope: restore what a dead VM left: %w", err)
-	} else if len(req.Hide) > 0 {
-		// A scoped command (aiac-intent #248): its view of the workspace leaves out the request's paths, so it
-		// runs as the exec identity in a fresh child, never on the parked root shell (scope_linux.go).
-		end, err = a.runScoped(req, stdin, w)
+	} else if len(req.Hide) > 0 || len(req.Read) > 0 || len(req.Write) > 0 {
+		// A scoped command (aiac-intent #248, #249): it runs in its own view of the workspace (hidden, read-only
+		// and writable paths), as the exec identity in a fresh child, never on the parked root shell
+		// (scope_view_linux.go).
+		end, err = a.runView(req, stdin, w)
 	} else if req.HasStdin {
 		// Spec §5.4's one thing the parked shell cannot do: `base64 -d > file` only
 		// terminates at EOF, and you cannot close a long-lived shell's stdin without

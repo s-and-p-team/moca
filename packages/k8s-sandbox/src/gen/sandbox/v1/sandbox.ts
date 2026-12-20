@@ -469,11 +469,17 @@ export interface Chunk {
  * that never sets it reads as false, which is proto3's default and the old
  * behaviour; only a worker that drops stdout is obliged to set it.
  *
- * The scope of one Exec. hide: glob patterns, relative to the workspace root (`notes/**`, `** /.env*`), of the
- * paths the command's view of the workspace leaves out. A later field may name the read-only and writable paths.
+ * The scope of one Exec, glob patterns relative to the workspace root (`notes/**`, `** /.env*`):
+ *   - hide: the paths the command's view of the workspace leaves out;
+ *   - read: the paths it may read but not change (a write fails);
+ *   - write: the paths it may change; their changes reach the workspace.
+ * When read or write is set, a write anywhere else succeeds in the command's view and is discarded when the
+ * command ends. A scope with only hide (the first shape, aiac-intent #248) leaves the rest of the workspace as it is.
  */
 export interface ExecScope {
   hide: string[];
+  read: string[];
+  write: string[];
 }
 
 /**
@@ -1876,13 +1882,19 @@ export const Chunk: MessageFns<Chunk> = {
 };
 
 function createBaseExecScope(): ExecScope {
-  return { hide: [] };
+  return { hide: [], read: [], write: [] };
 }
 
 export const ExecScope: MessageFns<ExecScope> = {
   encode(message: ExecScope, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     for (const v of message.hide) {
       writer.uint32(10).string(v!);
+    }
+    for (const v of message.read) {
+      writer.uint32(18).string(v!);
+    }
+    for (const v of message.write) {
+      writer.uint32(26).string(v!);
     }
     return writer;
   },
@@ -1902,6 +1914,22 @@ export const ExecScope: MessageFns<ExecScope> = {
           message.hide.push(reader.string());
           continue;
         }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.read.push(reader.string());
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.write.push(reader.string());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1912,13 +1940,23 @@ export const ExecScope: MessageFns<ExecScope> = {
   },
 
   fromJSON(object: any): ExecScope {
-    return { hide: globalThis.Array.isArray(object?.hide) ? object.hide.map((e: any) => globalThis.String(e)) : [] };
+    return {
+      hide: globalThis.Array.isArray(object?.hide) ? object.hide.map((e: any) => globalThis.String(e)) : [],
+      read: globalThis.Array.isArray(object?.read) ? object.read.map((e: any) => globalThis.String(e)) : [],
+      write: globalThis.Array.isArray(object?.write) ? object.write.map((e: any) => globalThis.String(e)) : [],
+    };
   },
 
   toJSON(message: ExecScope): unknown {
     const obj: any = {};
     if (message.hide?.length) {
       obj.hide = message.hide;
+    }
+    if (message.read?.length) {
+      obj.read = message.read;
+    }
+    if (message.write?.length) {
+      obj.write = message.write;
     }
     return obj;
   },
@@ -1929,6 +1967,8 @@ export const ExecScope: MessageFns<ExecScope> = {
   fromPartial<I extends Exact<DeepPartial<ExecScope>, I>>(object: I): ExecScope {
     const message = createBaseExecScope();
     message.hide = object.hide?.map((e) => e) || [];
+    message.read = object.read?.map((e) => e) || [];
+    message.write = object.write?.map((e) => e) || [];
     return message;
   },
 };

@@ -1,0 +1,360 @@
+//go:build linux
+
+package guestagent
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// scopeViewEnv names the root-only file that tells the lease shim to build a command's view (scope_view.go)
+// before it drops to the exec identity. The shim reads it, removes it and unsets the variable, so neither the
+// file nor the variable reaches the command.
+const scopeViewEnv = "MOCA_SCOPE_VIEW"
+
+// viewTmp is where the agent makes a scoped command's own folder: the guest's /tmp, its only writable place
+// outside the workspace (its /run is on the read-only rootfs, found on the KVM host). The folder is made
+// exclusively, root's, mode 0700, so the exec identity can neither read the plan in it nor have put anything
+// there first; it holds the plan and the mount point of the view's tmpfs, and is removed after the command.
+const viewTmp = "/tmp"
+
+// viewSpec is what the agent hands the shim: the workspace root, its exec identity, the plan, and Base, where
+// the shim mounts the root-only tmpfs that holds the overlay's upper and work layers (gone with the command's
+// mount namespace).
+type viewSpec struct {
+	Root string   `json:"root"`
+	UID  int      `json:"uid"`
+	GID  int      `json:"gid"`
+	Plan viewPlan `json:"plan"`
+	Base string   `json:"base"`
+}
+
+var viewSeq atomic.Int64
+
+// runView runs a scoped command (Request.Hide, .Read, .Write) in its own view of the workspace. The order is
+// the safety:
+//   - remount the workspace nodev,nosuid and hand it to the exec identity, as #248 and a lease do;
+//   - make each missing path that the scope names exactly as writable (a granted new file or folder), so a bind
+//     can carry it to the workspace; it is removed afterwards if the command left it empty;
+//   - plan the view (planView) from the real workspace;
+//   - start the lease shim in a new mount namespace: as root, it builds the view (buildView) over /workspace,
+//     then drops to the exec identity (no capabilities, no_new_privs, seccomp), so it cannot undo a mount.
+//
+// It fails closed: an image with no exec identity, or any step before the command, refuses the command.
+func (a *Agent) runView(req Request, stdin []byte, w *frameWriter) (End, error) {
+	lo := a.opts.Lease
+	if lo.CgroupRoot == "" {
+		return End{}, errors.New("guest-agent: scope: this guest has no exec identity (lease-v1), so it cannot scope a command")
+	}
+	root := a.opts.WorkDir
+	if err := remountNoDevNoSuid(root); err != nil {
+		return End{}, fmt.Errorf("guest-agent: scope: remount workspace nodev,nosuid: %w", err)
+	}
+	if _, err := normaliseWorkspace(root, lo.UID, lo.GID); err != nil {
+		return End{}, fmt.Errorf("guest-agent: scope: normalise workspace: %w", err)
+	}
+	t0 := time.Now()
+	created, err := makeGrantedPaths(root, req.Write, lo.UID, lo.GID)
+	defer func() { removeIfUntouched(root, created) }()
+	if err != nil {
+		return End{}, fmt.Errorf("guest-agent: scope: make the granted paths: %w", err)
+	}
+	entries, err := workspaceEntries(root)
+	if err != nil {
+		return End{}, fmt.Errorf("guest-agent: scope: list the workspace: %w", err)
+	}
+	plan := planView(entries, req.Hide, req.Read, req.Write)
+	dir, err := makeViewDir()
+	if err != nil {
+		return End{}, fmt.Errorf("guest-agent: scope: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	spec, err := writeViewSpec(dir, viewSpec{Root: root, UID: lo.UID, GID: lo.GID, Plan: plan, Base: filepath.Join(dir, "view")})
+	if err != nil {
+		return End{}, fmt.Errorf("guest-agent: scope: %w", err)
+	}
+	log.Printf("guest-agent: scope: view planned in %s: %d hidden, %d writable, %d read-only",
+		time.Since(t0), len(plan.Whiteouts), len(plan.Write), len(plan.Read))
+	end, runErr := a.runAsExecUserIn(req, stdin, w, spec)
+	// The command's own writes are in the workspace's page cache; the host's sync ran inside the command's view.
+	unix.Sync()
+	return end, runErr
+}
+
+// workspaceEntries lists every path under root (the #248 store excluded), relative and slash-separated.
+func workspaceEntries(root string) ([]viewEntry, error) {
+	var entries []viewEntry
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil || rel == "." {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == scopeStore {
+			return fs.SkipDir
+		}
+		entries = append(entries, viewEntry{Rel: rel, Dir: d.IsDir()})
+		return nil
+	})
+	return entries, err
+}
+
+// createdPath is a path runView made for a granted write, and how it looked when made.
+type createdPath struct {
+	Rel   string
+	Dir   bool
+	Mtime unix.Timespec
+}
+
+// makeGrantedPaths makes each missing path that a write pattern names exactly (`notes.md`), or the folder of a
+// pattern that covers one whole (`docs/**`), when its parent exists: an empty file or folder of the exec
+// identity, which a bind then carries to the workspace. Patterns with a wildcard before their end are left as
+// they are (a new file that only a wildcard matches stays in the command's view, and is discarded).
+func makeGrantedPaths(root string, write []string, uid, gid int) ([]createdPath, error) {
+	var made []createdPath
+	for _, p := range write {
+		rel, dir := strings.Trim(p, "/"), false
+		if strings.HasSuffix(rel, "/**") {
+			rel, dir = strings.TrimSuffix(rel, "/**"), true
+		}
+		if rel == "" || rel == "**" || strings.ContainsAny(rel, "*?[") || strings.Contains(rel, "..") {
+			continue
+		}
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if _, err := os.Lstat(full); err == nil {
+			continue
+		}
+		if st, err := os.Lstat(filepath.Dir(full)); err != nil || !st.IsDir() {
+			continue // Its parent is not there: nothing to make.
+		}
+		parentFD, err := unix.Openat2(unix.AT_FDCWD, filepath.Dir(full), &unix.OpenHow{
+			Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
+		if err != nil {
+			continue // A symlinked parent: leave it.
+		}
+		base := filepath.Base(full)
+		if dir {
+			err = unix.Mkdirat(parentFD, base, 0o2775)
+		} else {
+			var fd int
+			fd, err = unix.Openat(parentFD, base, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o664)
+			if err == nil {
+				unix.Close(fd)
+			}
+		}
+		if err == nil {
+			err = unix.Fchownat(parentFD, base, uid, gid, unix.AT_SYMLINK_NOFOLLOW)
+		}
+		var st unix.Stat_t
+		if err == nil {
+			err = unix.Fstatat(parentFD, base, &st, unix.AT_SYMLINK_NOFOLLOW)
+		}
+		unix.Close(parentFD)
+		if err != nil {
+			return made, fmt.Errorf("make %s: %w", rel, err)
+		}
+		made = append(made, createdPath{Rel: rel, Dir: dir, Mtime: st.Mtim})
+	}
+	return made, nil
+}
+
+// removeIfUntouched removes each path makeGrantedPaths made that the command left as it was made: an empty
+// file with its first mtime, or an empty folder. A path the command wrote stays.
+func removeIfUntouched(root string, made []createdPath) {
+	for i := len(made) - 1; i >= 0; i-- {
+		c := made[i]
+		full := filepath.Join(root, filepath.FromSlash(c.Rel))
+		var st unix.Stat_t
+		if err := unix.Lstat(full, &st); err != nil {
+			continue
+		}
+		if c.Dir {
+			_ = unix.Rmdir(full) // Fails, as it should, when the command put something in it.
+		} else if st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size == 0 && st.Mtim == c.Mtime {
+			_ = unix.Unlink(full)
+		}
+	}
+}
+
+// makeViewDir makes a scoped command's own folder in viewTmp: exclusively (a path already there is refused, so
+// nothing the exec identity made can be taken for it), root's, mode 0700.
+func makeViewDir() (string, error) {
+	dir := filepath.Join(viewTmp, "moca-scope-"+strconv.Itoa(os.Getpid())+"-"+strconv.FormatInt(viewSeq.Add(1), 10))
+	if err := unix.Mkdir(dir, 0o700); err != nil {
+		return "", fmt.Errorf("make the view's folder: %w", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		return "", err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != 0 || st.Mode&0o777 != 0o700 {
+		return "", fmt.Errorf("the view's folder %s is not root's own", dir)
+	}
+	return dir, nil
+}
+
+// writeViewSpec writes spec to a root-only file in dir and returns its path.
+func writeViewSpec(dir string, spec viewSpec) (string, error) {
+	data, err := json.Marshal(spec)
+	if err != nil {
+		return "", err
+	}
+	p := filepath.Join(dir, "plan.json")
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		return "", fmt.Errorf("write the view's plan: %w", err)
+	}
+	return p, nil
+}
+
+// buildViewFromEnv is the shim's first step for a scoped command: when scopeViewEnv names a plan, build the
+// view, enter it, and remove the plan and the variable. It runs as root, before the privilege drop, in the
+// fresh mount namespace the agent started the shim in.
+func buildViewFromEnv() error {
+	p := os.Getenv(scopeViewEnv)
+	if p == "" {
+		return nil
+	}
+	if err := os.Unsetenv(scopeViewEnv); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(p)
+	_ = os.Remove(p)
+	if err != nil {
+		return err
+	}
+	var spec viewSpec
+	if err := json.Unmarshal(data, &spec); err != nil {
+		return err
+	}
+	return buildView(spec)
+}
+
+// buildView builds the command's view of spec.Root, in this process's own mount namespace:
+//   - every mount private, so nothing here reaches the agent's namespace;
+//   - a root-only tmpfs at spec.Base holding the overlay's upper and work layers;
+//   - the real workspace bound at spec.Base/real (the overlay's lower layer, and the source of every bind);
+//   - a whiteout in the upper layer for each hidden path, so it is absent;
+//   - the overlay over the workspace root, nodev,nosuid: a write there goes to the tmpfs, gone with the command;
+//   - a read-write bind of each writable path, and a read-only bind of each read-only one, from the real copy;
+//   - the real copy detached, and the process moved into the view.
+func buildView(spec viewSpec) error {
+	root := spec.Root
+	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
+		return fmt.Errorf("make the mounts private: %w", err)
+	}
+	base := spec.Base
+	if err := os.Mkdir(base, 0o700); err != nil {
+		return err
+	}
+	if err := unix.Mount("moca-view", base, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0700"); err != nil {
+		return fmt.Errorf("mount the view's tmpfs: %w", err)
+	}
+	real, upper, work := base+"/real", base+"/upper", base+"/work"
+	for _, d := range []string{real, upper, work} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			return err
+		}
+	}
+	if err := unix.Mount(root, real, "", unix.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind the real workspace: %w", err)
+	}
+	// The upper layer's root and folders take the real ones' owner and mode, which the merged folders show.
+	if err := mirrorDir(real, upper); err != nil {
+		return err
+	}
+	for _, rel := range spec.Plan.Whiteouts {
+		if err := whiteout(real, upper, rel); err != nil {
+			return fmt.Errorf("hide %s: %w", rel, err)
+		}
+	}
+	opts := "lowerdir=" + real + ",upperdir=" + upper + ",workdir=" + work
+	if err := unix.Mount("overlay", root, "overlay", unix.MS_NOSUID|unix.MS_NODEV, opts); err != nil {
+		return fmt.Errorf("mount the overlay: %w", err)
+	}
+	for _, rel := range spec.Plan.Write {
+		if err := bindInView(real, root, rel, false); err != nil {
+			return fmt.Errorf("bind %s read-write: %w", rel, err)
+		}
+	}
+	for _, rel := range spec.Plan.Read {
+		if err := bindInView(real, root, rel, true); err != nil {
+			return fmt.Errorf("bind %s read-only: %w", rel, err)
+		}
+	}
+	if err := unix.Unmount(real, unix.MNT_DETACH); err != nil {
+		return fmt.Errorf("detach the real workspace: %w", err)
+	}
+	// The process's working folder is still the real one, under the overlay: move into the view.
+	return unix.Chdir(root)
+}
+
+// bindInView binds real/rel over root/rel, read-only when ro. "." is the whole workspace.
+func bindInView(real, root, rel string, ro bool) error {
+	src, dst := real, root
+	if rel != "." {
+		src, dst = filepath.Join(real, filepath.FromSlash(rel)), filepath.Join(root, filepath.FromSlash(rel))
+	}
+	if err := unix.Mount(src, dst, "", unix.MS_BIND, ""); err != nil {
+		return err
+	}
+	if !ro {
+		return nil
+	}
+	return unix.Mount("", dst, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV, "")
+}
+
+// whiteout makes rel absent from the overlay: its parent folders in upper (mirroring the real ones) and a
+// whiteout, a 0:0 character device, at its place.
+func whiteout(real, upper, rel string) error {
+	segs := strings.Split(rel, "/")
+	for i := 1; i < len(segs); i++ {
+		dir := strings.Join(segs[:i], "/")
+		u := filepath.Join(upper, filepath.FromSlash(dir))
+		if _, err := os.Lstat(u); err == nil {
+			continue
+		}
+		if err := os.Mkdir(u, 0o700); err != nil {
+			return err
+		}
+		if err := mirrorDir(filepath.Join(real, filepath.FromSlash(dir)), u); err != nil {
+			return err
+		}
+	}
+	return unix.Mknod(filepath.Join(upper, filepath.FromSlash(rel)), unix.S_IFCHR|0o000, 0)
+}
+
+// mirrorDir gives dst the owner and mode of src.
+func mirrorDir(src, dst string) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(src, &st); err != nil {
+		return err
+	}
+	if err := unix.Lchown(dst, int(st.Uid), int(st.Gid)); err != nil {
+		return err
+	}
+	return unix.Chmod(dst, st.Mode&0o7777)
+}
+
+// runAsExecUserIn is runAsExecUser for a scoped command: the shim starts in a new mount namespace, and builds
+// the view the plan at spec describes before it drops to the exec identity.
+func (a *Agent) runAsExecUserIn(req Request, stdin []byte, w *frameWriter, spec string) (End, error) {
+	return a.runAsExecUserWith(req, stdin, w, func(attr *syscall.SysProcAttr, env []string) []string {
+		attr.Unshareflags |= unix.CLONE_NEWNS
+		return append(env, scopeViewEnv+"="+spec)
+	})
+}

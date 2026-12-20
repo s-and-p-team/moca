@@ -3,9 +3,14 @@
 package guestagent
 
 import (
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // The store is root's, so these run as root (a Linux container, or the guest's own CI); elsewhere they skip.
@@ -130,4 +135,69 @@ func TestHideScopeWithNoMatchMakesNoStore(t *testing.T) {
 	if exists(t, root, scopeStore) {
 		t.Error("no store without a hidden path")
 	}
+}
+
+// hideScope is #248's way of hiding a path, kept to make the store a dead #248 VM could leave, which
+// restoreScope still undoes. It moves each workspace path that a pattern matches into the store, and returns how many. A matched
+// folder moves whole. The store must not exist (restoreScope ran first).
+func hideScope(root string, patterns []string) (int, error) {
+	var rels []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == scopeStore {
+			return fs.SkipDir
+		}
+		if scopeHides(patterns, rel) {
+			rels = append(rels, rel)
+			if d.IsDir() {
+				return fs.SkipDir // The folder moves whole.
+			}
+		}
+		return nil
+	})
+	if err != nil || len(rels) == 0 {
+		return 0, err
+	}
+	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer unix.Close(rootFD)
+	if err := unix.Mkdirat(rootFD, scopeStore, 0o700); err != nil {
+		return 0, fmt.Errorf("make the store: %w", err)
+	}
+	store, err := openStore(rootFD)
+	if err != nil {
+		return 0, err
+	}
+	defer unix.Close(store)
+	if err := unix.Fchownat(rootFD, scopeStore, 0, 0, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return 0, err
+	}
+	var entries []scopeEntry
+	for i, rel := range rels {
+		e := scopeEntry{Name: "e" + strconv.Itoa(i), Rel: rel}
+		entries = append(entries, e)
+		// The manifest names the entry before it moves, so a crash between the two leaves nothing unrecorded.
+		if err := writeManifest(store, entries); err != nil {
+			return i, err
+		}
+		parent, base, err := openParent(rootFD, rel)
+		if err != nil {
+			return i, err
+		}
+		err = unix.Renameat(parent, base, store, e.Name)
+		unix.Close(parent)
+		if err != nil {
+			return i, fmt.Errorf("move %s: %w", rel, err)
+		}
+	}
+	return len(rels), nil
 }

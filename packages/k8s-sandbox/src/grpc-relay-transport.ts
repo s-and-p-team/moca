@@ -4,6 +4,7 @@ import {
   DEFAULT_OUTPUT_CAP,
   OUTPUT_TRUNCATED_MARKER,
   SandboxCapacityRefusedError,
+  type ExecScopeOpts,
   type SandboxTransport,
 } from './transport.js';
 import { makeReqIdSource } from './req-id.js';
@@ -90,9 +91,15 @@ export function GrpcRelayTransport(
           // for every caller not on the microVM path, e.g. the container worker, which
           // ignores this field entirely). See the opts.workspaceKey doc comment above.
           workspaceKey: opts.workspaceKey ?? '',
-          // The call's scope, when the call's authority named one (#248); absent otherwise, as before.
-          ...(execOpts.scope && execOpts.scope.hide.length > 0
-            ? { scope: { hide: [...execOpts.scope.hide] } }
+          // The call's scope, when the call's authority named one (#248, #249); absent otherwise, as before.
+          ...(execOpts.scope && scopeNamesAnything(execOpts.scope)
+            ? {
+                scope: {
+                  hide: [...execOpts.scope.hide],
+                  read: [...(execOpts.scope.read ?? [])],
+                  write: [...(execOpts.scope.write ?? [])],
+                },
+              }
             : {}),
         }),
       });
@@ -220,4 +227,9 @@ export function GrpcRelayTransport(
       client.close?.(); // safe no-op for scripted fakes that don't implement close()
     },
   };
+}
+
+/** Whether a scope names any path, so an empty one is sent as no scope at all. */
+function scopeNamesAnything(scope: ExecScopeOpts): boolean {
+  return scope.hide.length > 0 || (scope.read?.length ?? 0) > 0 || (scope.write?.length ?? 0) > 0;
 }

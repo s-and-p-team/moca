@@ -127,6 +127,10 @@ type Spec struct {
 	// the command's view of the workspace leaves out. vmpool.Runner forwards it for a per-exec command; BashRunner
 	// (the container tier) ignores it.
 	Hide []string
+	// Read and Write are Exec.scope.read and .write (aiac-intent #249): the paths the command may read but not
+	// change, and the paths it may change. Forwarded with Hide; the container tier ignores them.
+	Read  []string
+	Write []string
 }
 
 // The Exec kinds as Spec.Kind spells them: the guest protocol's names

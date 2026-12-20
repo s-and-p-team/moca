@@ -163,10 +163,16 @@ message Chunk     { uint64 req_id = 1; bytes data = 2; Stream stream = 3; }   //
 // that never sets it reads as false, which is proto3's default and the old
 // behaviour; only a worker that drops stdout is obliged to set it.
 //
-// The scope of one Exec. hide: glob patterns, relative to the workspace root (`notes/**`, `**/.env*`), of the
-// paths the command's view of the workspace leaves out. A later field may name the read-only and writable paths.
+// The scope of one Exec, glob patterns relative to the workspace root (`notes/**`, `**/.env*`):
+//   - hide: the paths the command's view of the workspace leaves out;
+//   - read: the paths it may read but not change (a write fails);
+//   - write: the paths it may change; their changes reach the workspace.
+// When read or write is set, a write anywhere else succeeds in the command's view and is discarded when the
+// command ends. A scope with only hide (the first shape, aiac-intent #248) leaves the rest of the workspace as it is.
 message ExecScope {
   repeated string hide = 1;
+  repeated string read = 2;
+  repeated string write = 3;
 }
 
 // STDOUT ONLY, deliberately. A worker may cap stderr separately, but the seam

@@ -49,6 +49,9 @@ type Exec struct {
 	// leaves those paths out of the command's view of the workspace. A lease ignores it: one VM serves many
 	// Execs, and a scope is one call's.
 	Hide []string
+	// Read and Write are the scope's read-only and writable paths (aiac-intent #249), forwarded with Hide.
+	Read  []string
+	Write []string
 }
 
 // ExecKind is an Exec's kind, in the guest protocol's spelling (guestagent.RequestKind*).
@@ -646,6 +649,8 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 		Streaming: e.Streaming,
 		CapBytes:  OutputCapBytes,
 		Hide:      e.Hide,
+		Read:      e.Read,
+		Write:     e.Write,
 	}, out)
 	if ph != nil {
 		ph.Run = p.clk.Now().Sub(t0)

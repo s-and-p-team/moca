@@ -7,7 +7,7 @@ import type {
   WriteOperations,
 } from '@earendil-works/pi-coding-agent';
 import type { SandboxContext } from './transport.js';
-import type { ExecInPod } from './transport.js';
+import type { ExecInPod, ExecScopeOpts } from './transport.js';
 import { mapPath, shQuote } from './paths.js';
 import { DEFAULT_OUTPUT_CAP } from './transport.js';
 import { sandboxEnv } from './sandbox-env.js';
@@ -90,7 +90,19 @@ export function createPodEditOps(exec: ExecInPod, cfg: SandboxContext): EditOper
 }
 
 /** The scope of a bash command, from the authority that allowed it (#248); undefined: none. */
-export type ScopeFor = (command: string) => { hide: string[] } | undefined;
+export type ScopeFor = (command: string) => ExecScopeOpts | undefined;
+
+/** The scope of the file operation now running: the latest an allowed write or edit got (#249). */
+export type FileScope = () => ExecScopeOpts | undefined;
+
+/** `exec`, with every command carrying the scope `fileScope` names when it runs (#249). */
+export function scopedExec(exec: ExecInPod, fileScope?: FileScope): ExecInPod {
+  if (!fileScope) return exec;
+  return (command, opts) => {
+    const scope = fileScope();
+    return exec(command, scope ? { ...opts, scope } : opts);
+  };
+}
 
 export function createPodBashOps(
   exec: ExecInPod,

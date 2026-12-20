@@ -386,4 +386,15 @@ describe('GrpcRelayTransport scope (aiac-intent #248)', () => {
     expect(execs[1]?.scope).toBeUndefined();
     expect(execs[2]?.scope).toBeUndefined();
   });
+
+  it('puts the read-only and writable paths on the Exec too (#249)', async () => {
+    const { client, execs } = captureExecs();
+    const t = GrpcRelayTransport('sbx-1', client);
+    await t.exec('pytest -q', {
+      scope: { hide: ['**/.env*'], read: ['**'], write: ['parser.py'] },
+    });
+    await t.exec('ls', { scope: { hide: [], write: ['README.md'] } });
+    expect(execs[0]?.scope).toEqual({ hide: ['**/.env*'], read: ['**'], write: ['parser.py'] });
+    expect(execs[1]?.scope).toEqual({ hide: [], read: [], write: ['README.md'] });
+  });
 });

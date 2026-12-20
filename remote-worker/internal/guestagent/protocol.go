@@ -75,6 +75,10 @@ type Request struct {
 	// the command's view of the workspace leaves out (scope.go). omitempty, so an unscoped request is
 	// byte-identical to today's. Honoured for a per-exec command only.
 	Hide []string `json:"hide,omitempty"`
+	// Read and Write are the scope's read-only and writable paths (aiac-intent #249, scope.go): with either set,
+	// the command's view is an overlay whose other writes are discarded. omitempty, as Hide.
+	Read  []string `json:"read,omitempty"`
+	Write []string `json:"write,omitempty"`
 	// NormaliseWorkspace asks the guest to normalise the workspace before the
 	// command runs. omitempty for the same compatibility reason as Lease.
 	NormaliseWorkspace bool `json:"normalise_workspace,omitempty"`

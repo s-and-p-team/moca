@@ -36,6 +36,13 @@ export interface ExecResult {
  * returned `stdout`, so file ops get clean bytes. `stdin` feeds data (e.g. base64
  * for writes); `onData` streams output for bash; `signal` aborts; `timeout` is seconds.
  */
+/** A command's scope: workspace glob patterns to hide, keep read-only, and let it change (#248, #249). */
+export interface ExecScopeOpts {
+  hide: string[];
+  read?: string[];
+  write?: string[];
+}
+
 export type ExecInPod = (
   command: string,
   opts?: {
@@ -44,11 +51,12 @@ export type ExecInPod = (
     signal?: AbortSignal;
     timeout?: number; // seconds
     /**
-     * The command's scope, from the authority that decided the call (Sentry, aiac-intent #248): workspace
-     * patterns the command's sandbox leaves out. Absent: the whole workspace, as before. Only the relay
-     * transport carries it, and only the microVM tier honours it.
+     * The command's scope, from the authority that decided the call (Sentry, aiac-intent #248, #249): workspace
+     * patterns the command's sandbox leaves out (`hide`), keeps read-only (`read`) and lets it change (`write`).
+     * Absent: the whole workspace, as before. Only the relay transport carries it, and only the microVM tier
+     * honours it.
      */
-    scope?: { hide: string[] };
+    scope?: ExecScopeOpts;
   },
 ) => Promise<ExecResult>;
 

@@ -7,66 +7,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// runScoped runs a per-exec command whose request names paths to hide (scope.go). The order is the safety:
-//   - restore first: a VM that died in a scoped command left its hidden paths in the store;
-//   - remount the workspace nodev,nosuid and hand it to the exec identity, as a lease does (leaseHarden,
-//     normaliseWorkspace), so the command can still write the workspace as that identity;
-//   - move each hidden path into the root-only store, recording it in the store's manifest before the move;
-//   - run the command through the lease shim as the exec identity: it cannot open the store, undo a mount,
-//     or become root again;
-//   - restore.
-//
-// It fails closed: an image with no exec identity (no lease-v1), or any step before the command, refuses the
-// command rather than run it with the paths in view.
-func (a *Agent) runScoped(req Request, stdin []byte, w *frameWriter) (End, error) {
-	lo := a.opts.Lease
-	if lo.CgroupRoot == "" {
-		return End{}, errors.New("guest-agent: scope: this guest has no exec identity (lease-v1), so it cannot hide a path from a command")
-	}
-	root := a.opts.WorkDir
-	if err := restoreScope(root, lo.UID, lo.GID); err != nil {
-		return End{}, fmt.Errorf("guest-agent: scope: restore: %w", err)
-	}
-	if err := remountNoDevNoSuid(root); err != nil {
-		return End{}, fmt.Errorf("guest-agent: scope: remount workspace nodev,nosuid: %w", err)
-	}
-	if _, err := normaliseWorkspace(root, lo.UID, lo.GID); err != nil {
-		return End{}, fmt.Errorf("guest-agent: scope: normalise workspace: %w", err)
-	}
-	t0 := time.Now()
-	n, err := hideScope(root, req.Hide)
-	if err != nil {
-		if rerr := restoreScope(root, lo.UID, lo.GID); rerr != nil {
-			log.Printf("guest-agent: scope: restore after a failed hide: %v", rerr)
-		}
-		return End{}, fmt.Errorf("guest-agent: scope: hide: %w", err)
-	}
-	log.Printf("guest-agent: scope: hid %d path(s) for this command in %s", n, time.Since(t0))
-	end, runErr := a.runAsExecUser(req, stdin, w)
-	if err := restoreScope(root, lo.UID, lo.GID); err != nil {
-		log.Printf("guest-agent: scope: restore: %v", err)
-		if runErr == nil {
-			runErr = fmt.Errorf("guest-agent: scope: restore: %w", err)
-		}
-	}
-	// The host's own sync is part of the command (launcher_firecracker.go's wrapCommand: `( cmd ); sync`), so it
-	// ran before the restore. Without this one the restore's renames die with the VM, and the hidden paths stay in
-	// the store until the next scoped command (found on the KVM host, #248).
-	unix.Sync()
-	return end, runErr
-}
+// A scoped command runs in its own view of the workspace, built from mounts (runView, scope_view_linux.go,
+// aiac-intent #249). #248 moved the hidden paths into a store on the workspace instead; that store is gone, but a
+// VM that died in a #248 command can have left one, so restoreLeftScope and restoreScope stay, and bring its
+// paths back before any per-exec command.
 
 // restoreLeftScope restores the store a dead VM left, if any, before a per-exec command.
 func (a *Agent) restoreLeftScope() error {
@@ -79,9 +35,11 @@ func (a *Agent) restoreLeftScope() error {
 	return err
 }
 
-// runAsExecUser is runFreshChild through the lease shim: the command runs as the exec identity, in the
-// workspace, with the bounding set cleared, no_new_privs and the shim's seccomp filter.
-func (a *Agent) runAsExecUser(req Request, stdin []byte, w *frameWriter) (End, error) {
+// runAsExecUserWith is runFreshChild through the lease shim: the command runs as the exec identity, in the
+// workspace, with the bounding set cleared, no_new_privs and the shim's seccomp filter. adjust may change the
+// shim's process attributes and environment (runAsExecUserIn: a new mount namespace and the view's plan).
+func (a *Agent) runAsExecUserWith(req Request, stdin []byte, w *frameWriter,
+	adjust func(attr *syscall.SysProcAttr, env []string) []string) (End, error) {
 	lo := a.opts.Lease
 	shim := lo.ShimPath
 	if shim == "" {
@@ -90,6 +48,10 @@ func (a *Agent) runAsExecUser(req Request, stdin []byte, w *frameWriter) (End, e
 	cmd := exec.Command(shim, ShimArg, strconv.Itoa(lo.UID), strconv.Itoa(lo.GID), lo.Home, leaseExecUser,
 		ShimCwdInherited, "--", a.opts.Shell, "-c", req.Command)
 	cmd.Dir = a.opts.WorkDir
+	if adjust != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+		cmd.Env = adjust(cmd.SysProcAttr, os.Environ())
+	}
 	cmd.Stdout = w.stdoutWriter()
 	cmd.Stderr = w.stderrWriter()
 	// A command with no stdin reads /dev/null (cmd.Stdin nil), as on the parked shell: a pipe would make a tool
@@ -137,70 +99,6 @@ func (a *Agent) runAsExecUser(req Request, stdin []byte, w *frameWriter) (End, e
 // resolveBeneath is how every path under the workspace is opened for a move: beneath root, following no
 // symlink and no magic link, so a command that replaced a folder with a symlink cannot steer root's rename.
 const resolveBeneath = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
-
-// hideScope moves each workspace path that a pattern matches into the store, and returns how many. A matched
-// folder moves whole. The store must not exist (restoreScope ran first).
-func hideScope(root string, patterns []string) (int, error) {
-	var rels []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, p)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if rel == scopeStore {
-			return fs.SkipDir
-		}
-		if scopeHides(patterns, rel) {
-			rels = append(rels, rel)
-			if d.IsDir() {
-				return fs.SkipDir // The folder moves whole.
-			}
-		}
-		return nil
-	})
-	if err != nil || len(rels) == 0 {
-		return 0, err
-	}
-	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return 0, err
-	}
-	defer unix.Close(rootFD)
-	if err := unix.Mkdirat(rootFD, scopeStore, 0o700); err != nil {
-		return 0, fmt.Errorf("make the store: %w", err)
-	}
-	store, err := openStore(rootFD)
-	if err != nil {
-		return 0, err
-	}
-	defer unix.Close(store)
-	if err := unix.Fchownat(rootFD, scopeStore, 0, 0, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return 0, err
-	}
-	var entries []scopeEntry
-	for i, rel := range rels {
-		e := scopeEntry{Name: "e" + strconv.Itoa(i), Rel: rel}
-		entries = append(entries, e)
-		// The manifest names the entry before it moves, so a crash between the two leaves nothing unrecorded.
-		if err := writeManifest(store, entries); err != nil {
-			return i, err
-		}
-		parent, base, err := openParent(rootFD, rel)
-		if err != nil {
-			return i, err
-		}
-		err = unix.Renameat(parent, base, store, e.Name)
-		unix.Close(parent)
-		if err != nil {
-			return i, fmt.Errorf("move %s: %w", rel, err)
-		}
-	}
-	return len(rels), nil
-}
 
 // restoreScope moves each path in the store back to its place, and removes the store once it is empty. It
 // trusts a store only if it is a real directory, root's, mode 0700: one the exec identity made or replaced is
