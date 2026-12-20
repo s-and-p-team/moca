@@ -8,3 +8,6 @@ import "errors"
 func (a *Agent) runScoped(req Request, stdin []byte, w *frameWriter) (End, error) {
 	return End{}, errors.New("guest-agent: scope: hiding a path needs Linux")
 }
+
+// restoreLeftScope has nothing to restore off Linux.
+func (a *Agent) restoreLeftScope() error { return nil }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -60,7 +61,22 @@ func (a *Agent) runScoped(req Request, stdin []byte, w *frameWriter) (End, error
 			runErr = fmt.Errorf("guest-agent: scope: restore: %w", err)
 		}
 	}
+	// The host's own sync is part of the command (launcher_firecracker.go's wrapCommand: `( cmd ); sync`), so it
+	// ran before the restore. Without this one the restore's renames die with the VM, and the hidden paths stay in
+	// the store until the next scoped command (found on the KVM host, #248).
+	unix.Sync()
 	return end, runErr
+}
+
+// restoreLeftScope restores the store a dead VM left, if any, before a per-exec command.
+func (a *Agent) restoreLeftScope() error {
+	var st unix.Stat_t
+	if err := unix.Lstat(filepath.Join(a.opts.WorkDir, scopeStore), &st); err != nil {
+		return nil // No store: the common case.
+	}
+	err := restoreScope(a.opts.WorkDir, a.opts.Lease.UID, a.opts.Lease.GID)
+	unix.Sync()
+	return err
 }
 
 // runAsExecUser is runFreshChild through the lease shim: the command runs as the exec identity, in the
@@ -76,17 +92,24 @@ func (a *Agent) runAsExecUser(req Request, stdin []byte, w *frameWriter) (End, e
 	cmd.Dir = a.opts.WorkDir
 	cmd.Stdout = w.stdoutWriter()
 	cmd.Stderr = w.stderrWriter()
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		return End{}, err
+	// A command with no stdin reads /dev/null (cmd.Stdin nil), as on the parked shell: a pipe would make a tool
+	// that searches its stdin when it is one (`rg` with no path) search nothing (found on the KVM host, #248).
+	var in io.WriteCloser
+	if req.HasStdin {
+		var err error
+		if in, err = cmd.StdinPipe(); err != nil {
+			return End{}, err
+		}
 	}
 	if err := cmd.Start(); err != nil {
 		return End{}, err
 	}
-	go func() {
-		_, _ = in.Write(stdin)
-		_ = in.Close()
-	}()
+	if in != nil {
+		go func() {
+			_, _ = in.Write(stdin)
+			_ = in.Close()
+		}()
+	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	var timeout <-chan time.Time

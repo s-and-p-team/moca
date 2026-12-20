@@ -358,6 +358,10 @@ func (a *Agent) ServeConn(rw io.ReadWriteCloser) error {
 		// request arrives: that relies on the host serialising Execs per VM, and on a
 		// VM's mode being fixed for its life.
 		err = errors.New("guest-agent: this agent serves lease requests only")
+	} else if err = a.restoreLeftScope(); err != nil {
+		// A store a VM left when it died in a scoped command: its paths come back before any command, scoped or
+		// not, so turning the scope off never leaves them hidden (scope_linux.go). One lstat when there is none.
+		err = fmt.Errorf("guest-agent: scope: restore what a dead VM left: %w", err)
 	} else if len(req.Hide) > 0 {
 		// A scoped command (aiac-intent #248): its view of the workspace leaves out the request's paths, so it
 		// runs as the exec identity in a fresh child, never on the parked root shell (scope_linux.go).
