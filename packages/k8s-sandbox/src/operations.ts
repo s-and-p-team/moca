@@ -75,9 +75,18 @@ export function createPodWriteOps(exec: ExecInPod, cfg: SandboxContext): WriteOp
   };
 }
 
-export function createPodEditOps(exec: ExecInPod, cfg: SandboxContext): EditOperations {
+/**
+ * `writeExec` runs the edit's write (default `exec`). The extension gives it the scoped exec and keeps `exec`
+ * plain: the access test and the read only read the one path the authority checked, so they need no scoped VM,
+ * and a scoped VM costs every Exec its view (aiac-intent #250: about 35 ms each on nested virtualization).
+ */
+export function createPodEditOps(
+  exec: ExecInPod,
+  cfg: SandboxContext,
+  writeExec: ExecInPod = exec,
+): EditOperations {
   const read = createPodReadOps(exec, cfg);
-  const write = createPodWriteOps(exec, cfg);
+  const write = createPodWriteOps(writeExec, cfg);
   const q = mapper(cfg);
   return {
     readFile: read.readFile,

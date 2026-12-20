@@ -60,8 +60,14 @@ func normaliseWorkspace(root string, uid, gid int) (removed int, err error) {
 			removed++
 			return nil
 		}
-		if err := unix.Fchownat(unix.AT_FDCWD, path, uid, gid, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return fail(err)
+		// Only an entry that is not already uid:gid is chowned, and only one whose mode is not already the
+		// target is chmodded: each is an inode write, so rewriting an already-normalised tree cost every scoped
+		// command a write per entry (#250). The end state is the same. A setuid or setgid bit on an entry that
+		// already has the owner is still cleared, by the chmod below: the target mode leaves them out.
+		if int(st.Uid) != uid || int(st.Gid) != gid {
+			if err := unix.Fchownat(unix.AT_FDCWD, path, uid, gid, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				return fail(err)
+			}
 		}
 		var mode uint32
 		switch st.Mode & unix.S_IFMT {
@@ -72,6 +78,9 @@ func normaliseWorkspace(root string, uid, gid int) (removed int, err error) {
 			// rather than re-arm them under the new owner.
 			mode = st.Mode&0o7777&^(unix.S_ISUID|unix.S_ISGID) | 0o020
 		default:
+			return nil
+		}
+		if st.Mode&0o7777 == mode {
 			return nil
 		}
 		if err := unix.Fchmodat(unix.AT_FDCWD, path, mode, 0); err != nil {
