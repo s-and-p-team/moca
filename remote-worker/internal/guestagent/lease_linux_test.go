@@ -1816,3 +1816,63 @@ func TestSetPageReportingOrder(t *testing.T) {
 		t.Errorf("a failed write logged %q, want it to contain %q", logs.String(), want)
 	}
 }
+
+// An already-normalised entry is not rewritten (#250): no chown or chmod, so its inode change time stays.
+// A scoped command normalises the workspace before every Exec, and a write per entry cost it time.
+func TestNormaliseWorkspaceLeavesANormalisedEntryAlone(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root: normaliseWorkspace chowns")
+	}
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "a"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(ws, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := normaliseWorkspace(ws, 7000, 7000); err != nil {
+		t.Fatalf("first normaliseWorkspace: %v", err)
+	}
+	ctime := func(rel string) unix.Timespec {
+		var st unix.Stat_t
+		if err := unix.Lstat(filepath.Join(ws, rel), &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Ctim
+	}
+	before := map[string]unix.Timespec{".": ctime("."), "a": ctime("a"), "d": ctime("d")}
+	time.Sleep(20 * time.Millisecond) // timing: the ctime clock must move for a rewrite to show
+	if _, err := normaliseWorkspace(ws, 7000, 7000); err != nil {
+		t.Fatalf("second normaliseWorkspace: %v", err)
+	}
+	for rel, was := range before {
+		if now := ctime(rel); now != was {
+			t.Errorf("%s was rewritten by the second normalise (ctime %v -> %v)", rel, was, now)
+		}
+	}
+}
+
+// An entry that already has the owner still loses setuid and setgid, and still gains g+w (#250): skipping its
+// chown must not skip its chmod.
+func TestNormaliseWorkspaceStillFixesTheModeOfAnOwnedEntry(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root: normaliseWorkspace chowns")
+	}
+	ws := t.TempDir()
+	f := filepath.Join(ws, "f")
+	if err := os.WriteFile(f, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(f, 7000, 7000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(f, 0o644|os.ModeSetuid|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := normaliseWorkspace(ws, 7000, 7000); err != nil {
+		t.Fatalf("normaliseWorkspace: %v", err)
+	}
+	if uid, gid, mode := statOwner(t, f); uid != 7000 || gid != 7000 || mode != 0o664 {
+		t.Errorf("f is %d:%d %04o, want 7000:7000 0664 (setuid and setgid cleared, g+w added)", uid, gid, mode)
+	}
+}
