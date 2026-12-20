@@ -61,6 +61,11 @@ func ShimMain(args []string) {
 	if err != nil {
 		shimFail("args", err)
 	}
+	// A scoped command's view (aiac-intent #249): built as root, in the mount namespace the agent started this
+	// shim in, before every step below takes root away (scope_view_linux.go).
+	if err := buildViewFromEnv(); err != nil {
+		shimFail("scope view", err)
+	}
 	// The agent runs at oom_score_adj -1000 once it serves leases, and a fork inherits
 	// it. An Exec must stay an OOM candidate, or an OOM in it finds nothing it may kill:
 	// put it back to the default while still root, which (with CAP_SYS_RESOURCE) also

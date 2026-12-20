@@ -7,6 +7,7 @@ import {
   createPodWriteOps,
   createPodEditOps,
   createPodBashOps,
+  scopedExec,
   createPodLsOps,
   createPodFindOps,
 } from '../src/operations.js';
@@ -342,5 +343,33 @@ describe('bash ops scope (aiac-intent #248)', () => {
     };
     await createPodBashOps(fn, cfg).exec('ls', '/head', { onData: vi.fn() });
     expect(seen).toEqual([false]);
+  });
+});
+
+describe('file ops scope (aiac-intent #249)', () => {
+  it("sends the latest write's scope with every Exec of a scoped exec, and the command's own opts", async () => {
+    const seen: unknown[] = [];
+    const fn: ExecInPod = async (_command, opts) => {
+      seen.push(opts);
+      return { stdout: Buffer.from(''), exitCode: 0, truncated: false };
+    };
+    let current: { hide: string[]; write?: string[] } | undefined = {
+      hide: [],
+      write: ['README.md'],
+    };
+    const exec = scopedExec(fn, () => current);
+    // timing: a value passed through to the fake exec, never armed by anything.
+    await exec('mkdir -p /ws', { timeout: 3600 });
+    current = undefined;
+    await exec('base64 -d > /ws/a', { stdin: Buffer.from('') });
+    expect(seen).toEqual([
+      { timeout: 3600, scope: { hide: [], write: ['README.md'] } },
+      { stdin: Buffer.from('') },
+    ]);
+  });
+
+  it('is exec itself without a scope source, as before', () => {
+    const fn: ExecInPod = async () => ({ stdout: Buffer.from(''), exitCode: 0, truncated: false });
+    expect(scopedExec(fn)).toBe(fn);
   });
 });

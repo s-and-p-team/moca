@@ -12,7 +12,9 @@ import type { CapacityLatch } from './capacity-latch.js';
 import type { SandboxContext, SandboxTransport } from './transport.js';
 import {
   createPodBashOps,
+  type FileScope,
   type ScopeFor,
+  scopedExec,
   createPodEditOps,
   createPodFindOps,
   createPodLsOps,
@@ -78,6 +80,8 @@ export function k8sSandboxExtension(opts: {
   capacity?: CapacityLatch;
   /** The scope of a bash command, from the authority that allowed it (#248). Omitted: no scope. */
   scopeFor?: ScopeFor;
+  /** The scope of a write or an edit, from the authority that allowed it (#249). Omitted: no scope. */
+  fileScope?: FileScope;
 }): ExtensionFactory {
   return (pi: ExtensionAPI) => {
     if (!opts?.transport) {
@@ -118,11 +122,17 @@ export function k8sSandboxExtension(opts: {
     pi.registerTool(
       createReadTool(localCwd, { operations: createPodReadOps(fastTransport.exec, ctx) }),
     );
+    // A write's and an edit's Execs run in the same view as an allowed bash call (#249): the scope of the
+    // latest write or edit Sentry allowed, so a granted path reaches the workspace and nothing else does.
     pi.registerTool(
-      createWriteTool(localCwd, { operations: createPodWriteOps(fastTransport.exec, ctx) }),
+      createWriteTool(localCwd, {
+        operations: createPodWriteOps(scopedExec(fastTransport.exec, opts.fileScope), ctx),
+      }),
     );
     pi.registerTool(
-      createEditTool(localCwd, { operations: createPodEditOps(fastTransport.exec, ctx) }),
+      createEditTool(localCwd, {
+        operations: createPodEditOps(scopedExec(fastTransport.exec, opts.fileScope), ctx),
+      }),
     );
     pi.registerTool(
       createLsTool(localCwd, { operations: createPodLsOps(fastTransport.exec, ctx) }),

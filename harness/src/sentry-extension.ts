@@ -57,8 +57,11 @@ export function readSentrySettings(env: NodeJS.ProcessEnv = process.env): Sentry
   return { url: url.replace(/\/+$/, ''), token, timeoutMs };
 }
 
-/** A call's scope (#248): workspace patterns the call's sandbox leaves out. */
-export type Scope = { hide: string[] };
+/**
+ * A call's scope, workspace patterns for the call's sandbox: `hide` leaves paths out (#248); `read` keeps paths
+ * read-only and `write` lets them change, any other write being discarded with the call (#249).
+ */
+export type Scope = { hide: string[]; read?: string[]; write?: string[] };
 
 type Decision = { block: true; reason: string } | { scope?: Scope };
 
@@ -66,9 +69,20 @@ type Decision = { block: true; reason: string } | { scope?: Scope };
  * The scopes of the bash calls Sentry allowed in one turn, keyed by the command, for the sandbox's bash
  * operations to send with the call's Exec (#248). A queue per command: the same command allowed twice in a
  * turn gets its own scope each time. Each scope is taken once.
+ *
+ * It also keeps the latest scope Sentry gave a write or an edit, for the sandbox's file operations (#249): their
+ * Execs run in the same view, so a granted write reaches the workspace and nothing else does.
  */
 export class ScopeBoard {
   private readonly byCommand = new Map<string, Scope[]>();
+  private fileScope: Scope | undefined;
+
+  setFile(scope: Scope): void {
+    this.fileScope = scope;
+  }
+
+  /** The latest scope of an allowed write or edit, for its file operations. Bound, as `take`. */
+  file = (): Scope | undefined => this.fileScope;
 
   set(command: string, scope: Scope): void {
     const queue = this.byCommand.get(command) ?? [];
@@ -85,12 +99,32 @@ export class ScopeBoard {
   };
 }
 
+/** Patterns: an array of non-empty strings. */
+function isPatterns(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === 'string' && v !== '');
+}
+
 /** A body's scope: undefined when absent, null when it is there but not a scope (the call is then refused). */
 function readScope(value: unknown): Scope | undefined | null {
   if (value === undefined) return undefined;
-  const hide = (value as { hide?: unknown } | null)?.hide;
-  if (!Array.isArray(hide) || !hide.every((h) => typeof h === 'string' && h !== '')) return null;
-  return { hide: hide as string[] };
+  const { hide, read, write } = (value ?? {}) as {
+    hide?: unknown;
+    read?: unknown;
+    write?: unknown;
+  };
+  if (!isPatterns(hide)) return null;
+  if ((read !== undefined && !isPatterns(read)) || (write !== undefined && !isPatterns(write)))
+    return null;
+  return {
+    hide,
+    ...(isPatterns(read) && read.length > 0 ? { read } : {}),
+    ...(isPatterns(write) && write.length > 0 ? { write } : {}),
+  };
+}
+
+/** Whether a scope asks anything of the sandbox. */
+function hasScope(scope: Scope): boolean {
+  return scope.hide.length > 0 || (scope.read?.length ?? 0) > 0 || (scope.write?.length ?? 0) > 0;
 }
 
 /**
@@ -130,7 +164,7 @@ export async function askSentry(
         console.error(`[sentry] ${call.tool}: a malformed scope; refused`);
         return { block: true, reason: UNDECIDED };
       }
-      return scope && scope.hide.length > 0 ? { scope } : {};
+      return scope && hasScope(scope) ? { scope } : {};
     }
     if (body.decision === 'deny' && typeof body.reason === 'string' && body.reason !== '') {
       return { block: true, reason: body.reason };
@@ -169,7 +203,7 @@ export function sentryExtension(opts: {
   cwd: string;
   settings?: SentrySettings | null;
   fetchImpl?: typeof fetch;
-  /** Where an allowed bash call's scope goes, for the sandbox's bash operations (#248). Omitted: dropped. */
+  /** Where an allowed call's scope goes, for the sandbox's operations (#248, #249). Omitted: dropped. */
   scopes?: ScopeBoard;
 }): ExtensionFactory {
   // Read when the turn is built, so a refused value throws out of the turn rather than at a call.
@@ -201,6 +235,9 @@ export function sentryExtension(opts: {
       const command = (event.input as { command?: unknown }).command;
       if (decision.scope && event.toolName === 'bash' && typeof command === 'string') {
         opts.scopes?.set(command, decision.scope);
+      }
+      if (decision.scope && (event.toolName === 'write' || event.toolName === 'edit')) {
+        opts.scopes?.setFile(decision.scope);
       }
       return {};
     });

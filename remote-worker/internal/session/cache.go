@@ -99,6 +99,19 @@ func Fingerprint(e *pb.Exec) [32]byte {
 			putStr(h)
 		}
 	}
+	if read, write := e.GetScope().GetRead(), e.GetScope().GetWrite(); len(read) > 0 || len(write) > 0 {
+		// The read-only and writable paths (aiac-intent #249), after hide and tagged, so a hide-only scope encodes
+		// as before and no list can be mistaken for another.
+		putStr("scope-rw")
+		putLen(uint64(len(read)))
+		for _, r := range read {
+			putStr(r)
+		}
+		putLen(uint64(len(write)))
+		for _, w := range write {
+			putStr(w)
+		}
+	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out

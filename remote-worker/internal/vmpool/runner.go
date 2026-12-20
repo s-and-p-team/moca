@@ -70,7 +70,7 @@ func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, 
 			Name: s.Process.Name, ID: s.Process.ID, Cwd: s.Process.Cwd,
 			Tail: int(s.Process.Tail), Signal: s.Process.Signal,
 		},
-		Hide: s.Hide,
+		Hide: s.Hide, Read: s.Read, Write: s.Write,
 	}
 	if err == nil {
 		// ExecPhased, not Exec: Exec delegates to it with a throwaway Phases, so this costs

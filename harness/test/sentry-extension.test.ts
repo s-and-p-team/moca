@@ -372,3 +372,50 @@ describe('scopes (aiac-intent #248)', () => {
     ]);
   });
 });
+
+describe('read-only and writable scopes (aiac-intent #249)', () => {
+  const full = { hide: ['**/.env*'], read: ['**'], write: ['parser.py'] };
+
+  it("carries a scope's read and write, and drops empty lists", async () => {
+    const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', scope: full }));
+    const call = { sessionId: 's', tool: 'bash', input: {}, cwd: '/w' };
+    expect(await askSentry(settings(service.url), call)).toEqual({ scope: full });
+    const writeOnly = await fakeService(
+      json(200, { decision: 'allow', reason: 'ok', scope: { hide: [], read: [], write: ['a'] } }),
+    );
+    expect(await askSentry(settings(writeOnly.url), call)).toEqual({
+      scope: { hide: [], write: ['a'] },
+    });
+  });
+
+  it('refuses an allow whose read or write is malformed (fails closed)', async () => {
+    for (const scope of [
+      { hide: [], read: 'x' },
+      { hide: [], write: [1] },
+      { hide: [], read: [''] },
+    ]) {
+      const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', scope }));
+      expect(
+        await askSentry(settings(service.url), {
+          sessionId: 's',
+          tool: 'bash',
+          input: {},
+          cwd: '/w',
+        }),
+      ).toEqual({ block: true, reason: UNDECIDED });
+    }
+  });
+
+  it("keeps an allowed write's or edit's scope for the file operations, and not a read's", async () => {
+    const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', scope: full }));
+    const scopes = new ScopeBoard();
+    const handler = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+    );
+    await handler!({ toolName: 'read', input: { path: 'a' } }, ctx);
+    expect(scopes.file()).toBeUndefined();
+    await handler!({ toolName: 'write', input: { path: 'parser.py', content: 'x' } }, ctx);
+    expect(scopes.file()).toEqual(full);
+    expect(scopes.take('parser.py')).toBeUndefined(); // Not a bash command.
+  });
+});

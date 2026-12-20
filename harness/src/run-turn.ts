@@ -1590,7 +1590,16 @@ async function executeTurnCore(
   const extensionFactories = [
     flushExtension(backend),
     // Null sandbox ⇒ no extension ⇒ Pi's built-in tools run locally.
-    ...(sandbox ? [k8sSandboxExtension({ ...sandbox, capacity, scopeFor: scopes.take })] : []),
+    ...(sandbox
+      ? [
+          k8sSandboxExtension({
+            ...sandbox,
+            capacity,
+            scopeFor: scopes.take,
+            fileScope: scopes.file,
+          }),
+        ]
+      : []),
     checkpointExtension(store, sessionManager),
     toolChoiceExtension(),
     // SH_PROMPT_CACHE / SH_GATEWAY_CACHE (#754). Built here, not inside pi's loader, so a refused
