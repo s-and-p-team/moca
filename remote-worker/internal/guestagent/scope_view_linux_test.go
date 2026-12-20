@@ -70,8 +70,13 @@ func inView(t *testing.T, root string, hide, read, write []string, writes map[st
 	if entries, err = workspaceEntries(root); err != nil {
 		t.Fatal(err)
 	}
+	dir, err := makeViewDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
 	task, _ := json.Marshal(map[string]any{
-		"spec":   viewSpec{Root: root, Plan: planView(entries, hide, read, write)},
+		"spec":   viewSpec{Root: root, Plan: planView(entries, hide, read, write), Base: filepath.Join(dir, "view")},
 		"writes": writes, "reads": reads,
 	})
 	cmd := exec.Command(os.Args[0], "-test.run=^TestViewChild$", "-test.count=1")

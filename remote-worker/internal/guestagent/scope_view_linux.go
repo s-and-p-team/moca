@@ -24,17 +24,21 @@ import (
 // file nor the variable reaches the command.
 const scopeViewEnv = "MOCA_SCOPE_VIEW"
 
-// viewBase is where the shim keeps the view's own parts in the command's mount namespace: a root-only tmpfs
-// holding the overlay's upper and work layers. The exec identity cannot enter it, and it is gone with the
-// namespace when the command ends.
-const viewBase = "/run/moca-view"
+// viewTmp is where the agent makes a scoped command's own folder: the guest's /tmp, its only writable place
+// outside the workspace (its /run is on the read-only rootfs, found on the KVM host). The folder is made
+// exclusively, root's, mode 0700, so the exec identity can neither read the plan in it nor have put anything
+// there first; it holds the plan and the mount point of the view's tmpfs, and is removed after the command.
+const viewTmp = "/tmp"
 
-// viewSpec is what the agent hands the shim: the workspace root, its exec identity, and the plan.
+// viewSpec is what the agent hands the shim: the workspace root, its exec identity, the plan, and Base, where
+// the shim mounts the root-only tmpfs that holds the overlay's upper and work layers (gone with the command's
+// mount namespace).
 type viewSpec struct {
 	Root string   `json:"root"`
 	UID  int      `json:"uid"`
 	GID  int      `json:"gid"`
 	Plan viewPlan `json:"plan"`
+	Base string   `json:"base"`
 }
 
 var viewSeq atomic.Int64
@@ -72,11 +76,15 @@ func (a *Agent) runView(req Request, stdin []byte, w *frameWriter) (End, error) 
 		return End{}, fmt.Errorf("guest-agent: scope: list the workspace: %w", err)
 	}
 	plan := planView(entries, req.Hide, req.Read, req.Write)
-	spec, err := writeViewSpec(viewSpec{Root: root, UID: lo.UID, GID: lo.GID, Plan: plan})
+	dir, err := makeViewDir()
 	if err != nil {
 		return End{}, fmt.Errorf("guest-agent: scope: %w", err)
 	}
-	defer os.Remove(spec) // The shim removes it; this covers a shim that never started.
+	defer os.RemoveAll(dir)
+	spec, err := writeViewSpec(dir, viewSpec{Root: root, UID: lo.UID, GID: lo.GID, Plan: plan, Base: filepath.Join(dir, "view")})
+	if err != nil {
+		return End{}, fmt.Errorf("guest-agent: scope: %w", err)
+	}
 	log.Printf("guest-agent: scope: view planned in %s: %d hidden, %d writable, %d read-only",
 		time.Since(t0), len(plan.Whiteouts), len(plan.Write), len(plan.Read))
 	end, runErr := a.runAsExecUserIn(req, stdin, w, spec)
@@ -183,13 +191,30 @@ func removeIfUntouched(root string, made []createdPath) {
 	}
 }
 
-// writeViewSpec writes spec to a root-only file in /run and returns its path.
-func writeViewSpec(spec viewSpec) (string, error) {
+// makeViewDir makes a scoped command's own folder in viewTmp: exclusively (a path already there is refused, so
+// nothing the exec identity made can be taken for it), root's, mode 0700.
+func makeViewDir() (string, error) {
+	dir := filepath.Join(viewTmp, "moca-scope-"+strconv.Itoa(os.Getpid())+"-"+strconv.FormatInt(viewSeq.Add(1), 10))
+	if err := unix.Mkdir(dir, 0o700); err != nil {
+		return "", fmt.Errorf("make the view's folder: %w", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil {
+		return "", err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != 0 || st.Mode&0o777 != 0o700 {
+		return "", fmt.Errorf("the view's folder %s is not root's own", dir)
+	}
+	return dir, nil
+}
+
+// writeViewSpec writes spec to a root-only file in dir and returns its path.
+func writeViewSpec(dir string, spec viewSpec) (string, error) {
 	data, err := json.Marshal(spec)
 	if err != nil {
 		return "", err
 	}
-	p := filepath.Join("/run", "moca-scope-view-"+strconv.Itoa(os.Getpid())+"-"+strconv.FormatInt(viewSeq.Add(1), 10)+".json")
+	p := filepath.Join(dir, "plan.json")
 	if err := os.WriteFile(p, data, 0o600); err != nil {
 		return "", fmt.Errorf("write the view's plan: %w", err)
 	}
@@ -221,8 +246,8 @@ func buildViewFromEnv() error {
 
 // buildView builds the command's view of spec.Root, in this process's own mount namespace:
 //   - every mount private, so nothing here reaches the agent's namespace;
-//   - a root-only tmpfs at viewBase holding the overlay's upper and work layers;
-//   - the real workspace bound at viewBase/real (the overlay's lower layer, and the source of every bind);
+//   - a root-only tmpfs at spec.Base holding the overlay's upper and work layers;
+//   - the real workspace bound at spec.Base/real (the overlay's lower layer, and the source of every bind);
 //   - a whiteout in the upper layer for each hidden path, so it is absent;
 //   - the overlay over the workspace root, nodev,nosuid: a write there goes to the tmpfs, gone with the command;
 //   - a read-write bind of each writable path, and a read-only bind of each read-only one, from the real copy;
@@ -232,13 +257,14 @@ func buildView(spec viewSpec) error {
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("make the mounts private: %w", err)
 	}
-	if err := os.MkdirAll(viewBase, 0o700); err != nil {
+	base := spec.Base
+	if err := os.Mkdir(base, 0o700); err != nil {
 		return err
 	}
-	if err := unix.Mount("moca-view", viewBase, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0700"); err != nil {
+	if err := unix.Mount("moca-view", base, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0700"); err != nil {
 		return fmt.Errorf("mount the view's tmpfs: %w", err)
 	}
-	real, upper, work := viewBase+"/real", viewBase+"/upper", viewBase+"/work"
+	real, upper, work := base+"/real", base+"/upper", base+"/work"
 	for _, d := range []string{real, upper, work} {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			return err
