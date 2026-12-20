@@ -131,7 +131,11 @@ export function k8sSandboxExtension(opts: {
     );
     pi.registerTool(
       createEditTool(localCwd, {
-        operations: createPodEditOps(scopedExec(fastTransport.exec, opts.fileScope), ctx),
+        operations: createPodEditOps(
+          fastTransport.exec,
+          ctx,
+          scopedExec(fastTransport.exec, opts.fileScope),
+        ),
       }),
     );
     pi.registerTool(

@@ -368,6 +368,23 @@ describe('file ops scope (aiac-intent #249)', () => {
     ]);
   });
 
+  it("runs an edit's access test and read on the plain exec, and only its write on the scoped one (#250)", async () => {
+    const plain: string[] = [];
+    const scoped: string[] = [];
+    const reply = { stdout: Buffer.from('x'), exitCode: 0, truncated: false };
+    const ops = createPodEditOps(
+      async (command) => (plain.push(command), reply),
+      cfg,
+      async (command) => (scoped.push(command), reply),
+    );
+    await ops.access('/head/a.txt');
+    await ops.readFile('/head/a.txt');
+    await ops.writeFile('/head/a.txt', 'y');
+    expect(plain.length).toBe(2);
+    expect(scoped).toHaveLength(1);
+    expect(scoped[0]).toMatch(/^base64 -d > /);
+  });
+
   it('is exec itself without a scope source, as before', () => {
     const fn: ExecInPod = async () => ({ stdout: Buffer.from(''), exitCode: 0, truncated: false });
     expect(scopedExec(fn)).toBe(fn);
