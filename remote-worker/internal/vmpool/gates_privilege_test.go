@@ -70,6 +70,7 @@ var scannedPackages = map[string]map[string]string{
 		"lease_shim_linux.go": "runs inside the guest VM: the lease shim drops to the exec uid, then execs the Exec's argv (§3.5 constrains the host worker)",
 		"lease_linux.go":      "runs inside the guest VM: the lease exec path forks the shim into the Exec's cgroup (§3.5 constrains the host worker)",
 		"tracked_linux.go":    "runs inside the guest VM: process_start forks the shim into the tracked process's cgroup (§3.5 constrains the host worker)",
+		"scope_linux.go":      "runs inside the guest VM: a scoped per-exec command runs through the shim as the exec uid (aiac-intent #248; §3.5 constrains the host worker)",
 	},
 	"../session": {}, // internal/session — nothing here may spawn
 }

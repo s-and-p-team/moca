@@ -89,7 +89,14 @@ export function createPodEditOps(exec: ExecInPod, cfg: SandboxContext): EditOper
   };
 }
 
-export function createPodBashOps(exec: ExecInPod, cfg: SandboxContext): BashOperations {
+/** The scope of a bash command, from the authority that allowed it (#248); undefined: none. */
+export type ScopeFor = (command: string) => { hide: string[] } | undefined;
+
+export function createPodBashOps(
+  exec: ExecInPod,
+  cfg: SandboxContext,
+  scopeFor?: ScopeFor,
+): BashOperations {
   const q = mapper(cfg);
   return {
     // Pi passes `env` only to the bash tool, and it is the WHOLE harness process environment. Only
@@ -102,7 +109,9 @@ export function createPodBashOps(exec: ExecInPod, cfg: SandboxContext): BashOper
       const wrapped = pairs.length
         ? `cd ${q(cwd)} && env ${pairs.join(' ')} bash -c ${shQuote(command)}`
         : `cd ${q(cwd)} && ${command}`; // M2's exact form — unchanged when no env
-      const r = await exec(wrapped, { onData, signal, timeout });
+      // Looked up by the command as the model wrote it, the text the authority decided on.
+      const scope = scopeFor?.(command);
+      const r = await exec(wrapped, { onData, signal, timeout, ...(scope ? { scope } : {}) });
       // A cap trip means the command was SIGKILLed mid-flight with no exit status. Pi
       // treats a null code as non-failing (bash.ts:397), so returning the seam's null
       // here told the model a killed command had completed (#181). 137 = 128+9 is the

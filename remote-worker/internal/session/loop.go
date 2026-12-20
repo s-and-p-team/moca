@@ -1031,6 +1031,7 @@ func (s *Session) runOne(ctx context.Context, connDone <-chan struct{}, send fun
 		CacheDropAfterS: e.GetCacheDropAfterS(),
 		Kind:            specKind(e.GetKind()),
 		Process:         specProcess(e.GetProcess()),
+		Hide:            e.GetScope().GetHide(),
 	}, sink)
 
 	var frame *pb.WorkerFrame

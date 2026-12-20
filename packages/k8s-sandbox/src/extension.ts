@@ -12,6 +12,7 @@ import type { CapacityLatch } from './capacity-latch.js';
 import type { SandboxContext, SandboxTransport } from './transport.js';
 import {
   createPodBashOps,
+  type ScopeFor,
   createPodEditOps,
   createPodFindOps,
   createPodLsOps,
@@ -75,6 +76,8 @@ export function k8sSandboxExtension(opts: {
   fastTransport?: SandboxTransport;
   streamTransport?: SandboxTransport;
   capacity?: CapacityLatch;
+  /** The scope of a bash command, from the authority that allowed it (#248). Omitted: no scope. */
+  scopeFor?: ScopeFor;
 }): ExtensionFactory {
   return (pi: ExtensionAPI) => {
     if (!opts?.transport) {
@@ -130,10 +133,12 @@ export function k8sSandboxExtension(opts: {
 
     // Streaming / long-running ops → the stream tier.
     pi.registerTool(
-      createBashTool(localCwd, { operations: createPodBashOps(streamTransport.exec, ctx) }),
+      createBashTool(localCwd, {
+        operations: createPodBashOps(streamTransport.exec, ctx, opts.scopeFor),
+      }),
     );
     pi.registerTool(createPodGrepTool(localCwd, streamTransport.exec, ctx));
-    pi.on('user_bash', () => ({ operations: createPodBashOps(streamTransport.exec, ctx) }));
+    pi.on('user_bash', () => ({ operations: createPodBashOps(streamTransport.exec, ctx) })); // The user's `!`: no authority decided it.
 
     // STOP SPENDING THE TURN ON A HOST THAT IS REFUSING WORK (#452).
     //

@@ -90,6 +90,10 @@ export function GrpcRelayTransport(
           // for every caller not on the microVM path, e.g. the container worker, which
           // ignores this field entirely). See the opts.workspaceKey doc comment above.
           workspaceKey: opts.workspaceKey ?? '',
+          // The call's scope, when the call's authority named one (#248); absent otherwise, as before.
+          ...(execOpts.scope && execOpts.scope.hide.length > 0
+            ? { scope: { hide: [...execOpts.scope.hide] } }
+            : {}),
         }),
       });
 

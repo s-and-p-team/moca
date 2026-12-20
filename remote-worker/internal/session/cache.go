@@ -92,6 +92,13 @@ func Fingerprint(e *pb.Exec) [32]byte {
 		putLen(uint64(a.GetTail()))
 		putStr(a.GetSignal())
 	}
+	if hide := e.GetScope().GetHide(); len(hide) > 0 {
+		// After every field above, and only for a scoped Exec, so an unscoped one encodes as before.
+		putLen(uint64(len(hide)))
+		for _, h := range hide {
+			putStr(h)
+		}
+	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out

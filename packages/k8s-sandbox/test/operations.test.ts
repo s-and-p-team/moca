@@ -315,3 +315,32 @@ describe('find ops', () => {
     expect(calls[0].command).toBe("test -e '/workspace/x'");
   });
 });
+
+describe('bash ops scope (aiac-intent #248)', () => {
+  it("sends the scope the authority gave the command, looked up by the model's command", async () => {
+    const seen: Array<{ hide: string[] } | undefined> = [];
+    const fn: ExecInPod = async (_command, opts) => {
+      seen.push(opts?.scope);
+      return { stdout: Buffer.from(''), exitCode: 0, truncated: false };
+    };
+    const asked: string[] = [];
+    const ops = createPodBashOps(fn, cfg, (command) => {
+      asked.push(command);
+      return command === 'pytest -q' ? { hide: ['**/.env*'] } : undefined;
+    });
+    await ops.exec('pytest -q', '/head', { onData: vi.fn() });
+    await ops.exec('ls', '/head', { onData: vi.fn() });
+    expect(asked).toEqual(['pytest -q', 'ls']);
+    expect(seen).toEqual([{ hide: ['**/.env*'] }, undefined]);
+  });
+
+  it('sends no scope without a lookup, as before', async () => {
+    const seen: unknown[] = [];
+    const fn: ExecInPod = async (_command, opts) => {
+      seen.push(opts && 'scope' in opts);
+      return { stdout: Buffer.from(''), exitCode: 0, truncated: false };
+    };
+    await createPodBashOps(fn, cfg).exec('ls', '/head', { onData: vi.fn() });
+    expect(seen).toEqual([false]);
+  });
+});

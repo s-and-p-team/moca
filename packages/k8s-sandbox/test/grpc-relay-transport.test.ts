@@ -361,3 +361,29 @@ describe('GrpcRelayTransport capacity refusals (#452)', () => {
     await expect(emitError(message)).rejects.toThrow(message);
   });
 });
+
+describe('GrpcRelayTransport scope (aiac-intent #248)', () => {
+  function captureExecs(): { client: ExecClientLike; execs: ExecRequest['exec'][] } {
+    const { client: inner } = fakeClient({ exitCode: 0 });
+    const execs: ExecRequest['exec'][] = [];
+    const client: ExecClientLike = {
+      ...inner,
+      exec(request: ExecRequest) {
+        execs.push(request.exec);
+        return inner.exec(request);
+      },
+    };
+    return { client, execs };
+  }
+
+  it("puts the call's scope on the Exec, and none when the call has none", async () => {
+    const { client, execs } = captureExecs();
+    const t = GrpcRelayTransport('sbx-1', client);
+    await t.exec('pytest -q', { scope: { hide: ['**/.env*', 'notes/**'] } });
+    await t.exec('ls');
+    await t.exec('ls', { scope: { hide: [] } });
+    expect(execs[0]?.scope?.hide).toEqual(['**/.env*', 'notes/**']);
+    expect(execs[1]?.scope).toBeUndefined();
+    expect(execs[2]?.scope).toBeUndefined();
+  });
+});

@@ -42,7 +42,7 @@ import { budgetVoterExtension, branchSpend, resolveBudgetLimit } from './budget-
 import { AMBIENT_KEY_SENTINEL } from './ambient-sentinel.js';
 import { toolChoiceExtension } from './tool-choice-extension.js';
 import { promptCacheExtension } from './prompt-cache-extension.js';
-import { sentryExtension } from './sentry-extension.js';
+import { ScopeBoard, sentryExtension } from './sentry-extension.js';
 // Type-only import (erased at compile time) so it is safe against the run-leaf↔run-turn value
 // cycle: run-leaf.ts imports values from run-turn.js, but a `import type` adds no runtime edge.
 import type { LeafUsage } from './run-leaf.js';
@@ -1585,10 +1585,12 @@ async function executeTurnCore(
   // different hosts, and a module-level flag would fail one session's turn because some
   // other session's host filled up (#452).
   const capacity = createCapacityLatch();
+  // The scopes Sentry gives this turn's bash calls, from its hook to the sandbox's Exec (#248).
+  const scopes = new ScopeBoard();
   const extensionFactories = [
     flushExtension(backend),
     // Null sandbox ⇒ no extension ⇒ Pi's built-in tools run locally.
-    ...(sandbox ? [k8sSandboxExtension({ ...sandbox, capacity })] : []),
+    ...(sandbox ? [k8sSandboxExtension({ ...sandbox, capacity, scopeFor: scopes.take })] : []),
     checkpointExtension(store, sessionManager),
     toolChoiceExtension(),
     // SH_PROMPT_CACHE / SH_GATEWAY_CACHE (#754). Built here, not inside pi's loader, so a refused
@@ -1625,7 +1627,7 @@ async function executeTurnCore(
   }
   // SH_SENTRY_URL: Sentry's check of each tool call (off when unset). LAST, so the input it checks
   // is the input that runs: a later `tool_call` handler could still change it.
-  extensionFactories.push(sentryExtension({ cwd: sandbox ? sandbox.podCwd : cwd }));
+  extensionFactories.push(sentryExtension({ cwd: sandbox ? sandbox.podCwd : cwd, scopes }));
 
   const { settingsManager, loaderOptions } = turnLoaderInputs({
     config,
