@@ -23,15 +23,15 @@ git submodule update --init
 
 The file is git-ignored. Make it mode 0600 and never commit it.
 
-| Name | Value |
-|---|---|
-| `SH_RELAY_TOKEN` | a random token, e.g. `openssl rand -hex 32` |
-| `MOCA_RELAY_EXEC_TOKEN` | another random token |
-| `SH_TURNS_PER_WORKER` | `4` |
-| `ANTHROPIC_BASE_URL` | the gateway URL |
-| `ANTHROPIC_API_KEY` | the gateway key |
-| `SH_MODEL` | `claude-haiku-4-5-20251001` (the agent model, decided in s-and-p-team/aiac-intent#241) |
-| `SH_MODEL_CUSTOM` | `1` (the gateway's model name is not in the built-in catalog) |
+| Name                    | Value                                                                                  |
+| ----------------------- | -------------------------------------------------------------------------------------- |
+| `SH_RELAY_TOKEN`        | a random token, e.g. `openssl rand -hex 32`                                            |
+| `MOCA_RELAY_EXEC_TOKEN` | another random token                                                                   |
+| `SH_TURNS_PER_WORKER`   | `4`                                                                                    |
+| `ANTHROPIC_BASE_URL`    | the gateway URL                                                                        |
+| `ANTHROPIC_API_KEY`     | the gateway key                                                                        |
+| `SH_MODEL`              | `claude-haiku-4-5-20251001` (the agent model, decided in s-and-p-team/aiac-intent#241) |
+| `SH_MODEL_CUSTOM`       | `1` (the gateway's model name is not in the built-in catalog)                          |
 
 ## 3. Build and start
 
@@ -81,18 +81,70 @@ sandbox, not in the worker.
 
 `harness/src/sentry-extension.ts` sends each user turn to Sentry's policy
 service, which infers the task's policy from them, and asks the service
-before each call of a file tool (`read`, `write`, `edit`, `grep`, `find`,
+before each call of `bash` and of a file tool (`read`, `write`, `edit`, `grep`, `find`,
 `ls`). It is off unless `SH_SENTRY_URL` is set (a blank value is off too).
 To turn it on, add to `.env` and recreate the supervisor (step 3):
 
-| Name | Value |
-|---|---|
-| `SH_SENTRY_URL` | the service, e.g. `http://host.containers.internal:8765` for one on the host (podman) |
-| `SH_SENTRY_TOKEN` | the service's bearer token |
-| `SH_SENTRY_TIMEOUT_MS` | optional; default `50000` |
+| Name                   | Value                                                                                 |
+| ---------------------- | ------------------------------------------------------------------------------------- |
+| `SH_SENTRY_URL`        | the service, e.g. `http://host.containers.internal:8765` for one on the host (podman) |
+| `SH_SENTRY_TOKEN`      | the service's bearer token                                                            |
+| `SH_SENTRY_TIMEOUT_MS` | optional; default `50000`                                                             |
 
 Sentry fails closed: a call that the service does not allow, or cannot
 decide, is refused, and the reason goes to the model as the tool's error.
+
+### When Sentry asks the user: the approval gate
+
+Some calls are the user's to decide: a script or an interpreter (Sentry
+cannot read the code it runs, so the task's grants do not settle it), or
+a call that the task does not cover. With Sentry on, these stop the turn
+at Moca's approval gate on both the container and the microVM tiers.
+(On a scoped microVM tier, a script that is refused only because Sentry
+cannot read it is allowed in its scoped VM, so it opens no gate.)
+
+1. The harness sends each call with `"asks": true`, and the service
+   answers `{"decision": "ask", "reason", "ask_id"}`. The call does not
+   run. Its result tells the model that the user was asked. A durable
+   `gate-request` entry (`source: "sentry"`, with the ask id and
+   Sentry's reason) opens the gate. The run is aborted once the call has
+   ended, so the turn stops there without the model's cooperation.
+2. The turn ends with `"stopReason": "paused"` and its `gate`:
+   `{gateId, summary, proposed_action, reason, askId}` (in the SSE
+   `done` frame too). Until the gate is answered, a turn of the session
+   runs nothing and returns the same `paused` result.
+3. The user answers on the next `/turn` with Moca's gate decision, the
+   prompt being optional:
+
+   ```sh
+   curl -s -H 'Content-Type: application/json' \
+     -d '{"sessionId":"<id>","gateDecision":{"gateId":0,"action":"reject","feedback":"not that script"}}' \
+     http://127.0.0.1:8080/turn
+   ```
+
+   For `approve` or `reject`, the harness sends the answer to the service
+   (`POST /v1/sessions/<id>/answers {"ask_id", "decision": "allow" | "deny"}`)
+   before the agent runs. For every action it then writes a
+   `gate-decision` entry. The
+   service learns the answer for exactly that call:
+   - `approve`: the call runs on the retry. A file call stays allowed
+     for the rest of the task; a script is asked again the next time,
+     since its code can change.
+   - `reject`: a later identical call is refused as "the user denied
+     this call when Sentry asked".
+   - `abort`: no decision. The service is not told, so no rule is
+     written, and the call stays refused as before (a retry asks
+     again).
+
+   With no prompt, the agent continues with Moca's own note of the
+   answer. That note is not sent to Sentry as a user turn.
+
+A decision that answers no pending Sentry gate gets `422
+gate_decision_refused`. If the service does not take the answer, the
+turn gets `503 sentry_unavailable` and the gate stays open, so the same
+decision can be sent again. The service answers a repeated identical
+answer with 200 and changes nothing. A gate of a leaf job is answered as
+before; only a Sentry gate holds a `/turn` session.
 
 ## Stop
 

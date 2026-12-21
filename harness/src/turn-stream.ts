@@ -37,6 +37,8 @@ export type TurnStreamFrame =
       usage?: LeafUsage;
       sandbox?: TurnResult['sandbox'];
       workspace?: TurnWorkspace;
+      /** With `stopReason: 'paused'`: the turn stopped at Sentry's gate (#262). */
+      gate?: TurnResult['gate'];
     }
   | {
       type: 'error';
@@ -122,7 +124,9 @@ export const CLEAN_STOP_REASONS = new Set(['stop', 'length', 'end_turn', 'max_to
  * differs.
  */
 export function terminalFrame(result: TurnResult): TurnStreamFrame {
-  const clean = CLEAN_STOP_REASONS.has(result.stopReason);
+  // A turn paused at Sentry's gate (#262) ended as designed, waiting for the user: `done`, with its gate.
+  const clean =
+    CLEAN_STOP_REASONS.has(result.stopReason) || (result.stopReason === 'paused' && !!result.gate);
   if (clean) {
     return {
       type: 'done',
@@ -133,6 +137,7 @@ export function terminalFrame(result: TurnResult): TurnStreamFrame {
       // streamed client ends with them as a sync one does.
       ...(result.sandbox ? { sandbox: result.sandbox } : {}),
       ...(result.workspace ? { workspace: result.workspace } : {}),
+      ...(result.gate ? { gate: result.gate } : {}),
     };
   }
   return {

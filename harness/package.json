@@ -7,6 +7,7 @@
     "./ambient-sentinel": "./src/ambient-sentinel.ts",
     "./audit-log": "./src/audit-log.ts",
     "./run-turn": "./src/run-turn.ts",
+    "./gate": "./src/gate.ts",
     "./turn-stream": "./src/turn-stream.ts",
     "./run-leaf": "./src/run-leaf.ts",
     "./leaf-job-runner": "./src/leaf-job-runner.ts",

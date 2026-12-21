@@ -181,6 +181,56 @@ describe('POST /turn', () => {
     expect(JSON.parse(res.body).error).toBe('prompt_required');
   });
 
+  // Sentry's gate (aiac-intent #262): the user's answer is Moca's gate decision, and it needs no prompt.
+  it('passes a gate decision to runTurn, with no prompt', async () => {
+    mockedRunTurn.mockResolvedValueOnce({
+      sessionId: 's-gate',
+      response: 'ok',
+      stopReason: 'stop',
+    });
+    const decision = { gateId: 0, action: 'reject', feedback: 'not that script' };
+    const res = await request('POST', '/turn', { sessionId: 's-gate', gateDecision: decision });
+    expect(res.status).toBe(200);
+    expect(mockedRunTurn).toHaveBeenCalledWith('', 's-gate', expect.any(Object), decision);
+  });
+
+  it('refuses a malformed gate decision', async () => {
+    const res = await request('POST', '/turn', {
+      sessionId: 's-gate',
+      gateDecision: { gateId: 'zero', action: 'reject' },
+    });
+    expect(res.status).toBe(400);
+    expect(JSON.parse(res.body).error).toBe('invalid_gate_decision');
+  });
+
+  it('answers 422 for a decision that answers no gate, and 503 when Sentry did not take it', async () => {
+    mockedRunTurn.mockRejectedValueOnce(
+      Object.assign(new Error('the session has no pending Sentry gate'), {
+        name: 'GateDecisionError',
+      }),
+    );
+    const refused = await request('POST', '/turn', {
+      sessionId: 's-gate',
+      gateDecision: { gateId: 0, action: 'approve' },
+    });
+    expect(refused.status).toBe(422);
+    expect(JSON.parse(refused.body)).toMatchObject({
+      error: 'gate_decision_refused',
+      message: 'the session has no pending Sentry gate',
+    });
+    mockedRunTurn.mockRejectedValueOnce(
+      Object.assign(new Error('Sentry did not take the answer: HTTP 500'), {
+        name: 'SentryAnswerError',
+      }),
+    );
+    const unavailable = await request('POST', '/turn', {
+      sessionId: 's-gate',
+      gateDecision: { gateId: 0, action: 'approve' },
+    });
+    expect(unavailable.status).toBe(503);
+    expect(JSON.parse(unavailable.body).error).toBe('sentry_unavailable');
+  });
+
   it('returns 400 on invalid JSON', async () => {
     const res = await new Promise<{ status: number; body: string }>((resolve, reject) => {
       const url = new URL('/turn', baseUrl);
@@ -351,6 +401,40 @@ describe('POST /turn — back-compat & streaming', () => {
     const parsed = JSON.parse(res.raw);
     expect(parsed.error).toBe('session_not_found');
     expect(parsed.sessionId).toBe('xyz');
+  });
+
+  it('a paused turn streams a done frame with its gate, and a decision reaches executeTurn', async () => {
+    const gate = {
+      gateId: 0,
+      summary: 'Sentry asks whether the agent may run `python3 tools/prepare.py`.',
+      proposed_action: 'run `python3 tools/prepare.py`',
+      source: 'sentry' as const,
+      askId: 'call-9',
+      reason: 'Sentry: an interpreter.',
+      tool: 'bash',
+    };
+    mockedExecuteTurn.mockResolvedValueOnce({
+      sessionId: 's-gate',
+      response: '',
+      stopReason: 'paused',
+      gate,
+    });
+    const decision = { gateId: 0, action: 'reject' };
+    const res = await sseRequest(
+      { Accept: 'text/event-stream' },
+      { sessionId: 's-gate', gateDecision: decision },
+    );
+    expect(res.status).toBe(200);
+    expect(mockedExecuteTurn).toHaveBeenLastCalledWith(
+      expect.objectContaining({ prompt: '', gateDecision: decision }),
+    );
+    const last = res.raw
+      .split('\n\n')
+      .filter((b) => b.startsWith('event:'))
+      .at(-1)!;
+    expect(last.startsWith('event: done')).toBe(true);
+    expect(last).toContain('"stopReason":"paused"');
+    expect(last).toContain('"askId":"call-9"');
   });
 
   it('missing prompt + streaming Accept → 400 prompt_required (pre-flight, before the branch)', async () => {
