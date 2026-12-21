@@ -28,6 +28,7 @@ type viewReport struct {
 	Listing   []string          `json:"listing"`   // The view's root folder, sorted.
 	WriteErrs map[string]string `json:"writeErrs"` // Each attempted write's error ("" when it succeeded).
 	Reads     map[string]string `json:"reads"`     // Each attempted read's content, or "ERR: <err>".
+	Runs      []string          `json:"runs"`      // Each command's output, then "ERR: <err>" when it failed.
 }
 
 func viewWorkspace(t *testing.T) string {
@@ -58,6 +59,12 @@ func viewWorkspace(t *testing.T) string {
 // returns what it saw.
 func inView(t *testing.T, root string, hide, read, write []string, writes map[string]string, reads []string) viewReport {
 	t.Helper()
+	return inViewRun(t, root, hide, read, write, writes, reads, nil)
+}
+
+// inViewRun is inView, and then it runs each shell command of runs in the view's root, in order.
+func inViewRun(t *testing.T, root string, hide, read, write []string, writes map[string]string, reads, runs []string) viewReport {
+	t.Helper()
 	entries, err := workspaceEntries(root)
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +84,7 @@ func inView(t *testing.T, root string, hide, read, write []string, writes map[st
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	task, _ := json.Marshal(map[string]any{
 		"spec":   viewSpec{Root: root, Plan: planView(entries, hide, read, write), Base: filepath.Join(dir, "view")},
-		"writes": writes, "reads": reads,
+		"writes": writes, "reads": reads, "runs": runs,
 	})
 	cmd := exec.Command(os.Args[0], "-test.run=^TestViewChild$", "-test.count=1")
 	cmd.Env = append(os.Environ(), viewChildEnv+"="+string(task))
@@ -109,6 +116,7 @@ func TestViewChild(t *testing.T) {
 		Spec   viewSpec          `json:"spec"`
 		Writes map[string]string `json:"writes"`
 		Reads  []string          `json:"reads"`
+		Runs   []string          `json:"runs"`
 	}
 	if err := json.Unmarshal([]byte(raw), &task); err != nil {
 		t.Fatal(err)
@@ -140,6 +148,16 @@ func TestViewChild(t *testing.T) {
 		} else {
 			r.Reads[rel] = string(data)
 		}
+	}
+	for _, line := range task.Runs {
+		cmd := exec.Command("sh", "-c", line)
+		cmd.Dir = task.Spec.Root
+		out, err := cmd.CombinedOutput()
+		entry := string(out)
+		if err != nil {
+			entry += "ERR: " + err.Error()
+		}
+		r.Runs = append(r.Runs, entry)
 	}
 	data, _ := json.Marshal(r)
 	os.Stdout.WriteString("REPORT " + string(data) + "\n")
@@ -252,5 +270,80 @@ func TestAHideOnlyScopeKeepsTheRestWritable(t *testing.T) {
 	}
 	if tp, _ := readReal(t, root, "tests/test_parser.py"); tp != "t2\n" {
 		t.Fatalf("tests/test_parser.py = %q, want the change in the workspace", tp)
+	}
+}
+
+// gitWorkspace is viewWorkspace as a git repository with one commit.
+func gitWorkspace(t *testing.T) string {
+	t.Helper()
+	root := viewWorkspace(t)
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	for _, line := range []string{"git init -q -b main", "git add parser.py README.md", git + " commit -q -m first"} {
+		cmd := exec.Command("sh", "-c", line)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", line, err, out)
+		}
+	}
+	return root
+}
+
+const git = "git -c user.name=agent -c user.email=agent@example.com"
+
+// The scope of a call that writes the repository's history (aiac-intent #271).
+var (
+	historyRead  = []string{"**", ".git/hooks/**", ".git/config"}
+	historyWrite = []string{"parser.py", "README.md", ".git/**"}
+)
+
+func TestAGrantedAddAndCommitInTwoScopedCallsMakeOneCommitThatAThirdCallSees(t *testing.T) {
+	root := gitWorkspace(t)
+	inViewRun(t, root, demoHide, historyRead, historyWrite, map[string]string{"parser.py": "v2\n"}, nil,
+		[]string{"git add parser.py"})
+	r := inViewRun(t, root, demoHide, historyRead, historyWrite, nil, nil, []string{git + " commit -q -m fix"})
+	if strings.Contains(r.Runs[0], "ERR") {
+		t.Fatalf("commit: %s", r.Runs[0])
+	}
+	// The third call has no grant to write the history: it reads .git, and sees the commit.
+	r = inViewRun(t, root, demoHide, demoRead, demoWrite, nil, nil, []string{"git log --oneline", "git status --short"})
+	if !strings.Contains(r.Runs[0], "fix") || !strings.Contains(r.Runs[0], "first") {
+		t.Fatalf("git log = %q, want the commit of the second call", r.Runs[0])
+	}
+}
+
+func TestAHistoryWritingCallCannotChangeTheHooksOrTheConfig(t *testing.T) {
+	root := gitWorkspace(t)
+	r := inViewRun(t, root, demoHide, historyRead, historyWrite,
+		map[string]string{".git/hooks/pre-commit": "#!/bin/sh\n", ".git/config": "[core]\n\thooksPath = /tmp\n"}, nil,
+		[]string{"git config core.hooksPath /tmp"})
+	for _, rel := range []string{".git/hooks/pre-commit", ".git/config"} {
+		if r.WriteErrs[rel] == "" {
+			t.Fatalf("a write of %s succeeded; want it read-only", rel)
+		}
+	}
+	if !strings.Contains(r.Runs[0], "ERR") {
+		t.Fatalf("git config succeeded: %q", r.Runs[0])
+	}
+	if _, ok := readReal(t, root, ".git/hooks/pre-commit"); ok {
+		t.Fatal("the hook reached the workspace")
+	}
+}
+
+func TestAnotherCallSeesGitReadOnly(t *testing.T) {
+	root := gitWorkspace(t)
+	r := inViewRun(t, root, demoHide, demoRead, demoWrite, map[string]string{"parser.py": "v3\n"}, nil,
+		[]string{"git add parser.py"})
+	if !strings.Contains(r.Runs[0], "ERR") {
+		t.Fatalf("git add succeeded with .git read-only: %q", r.Runs[0])
+	}
+}
+
+func TestAHistoryWritingCallStillCannotAddAHiddenFile(t *testing.T) {
+	root := gitWorkspace(t)
+	r := inViewRun(t, root, demoHide, historyRead, historyWrite, nil, nil, []string{"git add -f .env"})
+	if !strings.Contains(r.Runs[0], "ERR") {
+		t.Fatalf("git add of the hidden .env succeeded: %q", r.Runs[0])
 	}
 }

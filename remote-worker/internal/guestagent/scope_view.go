@@ -60,7 +60,25 @@ func planView(entries []viewEntry, hide, read, write []string) viewPlan {
 		}
 		return false
 	}
+	exceptions := readExceptions(read, write)
 	var p viewPlan
+	// protect binds read-only, on top of a folder bound whole read-write, each entry under dir that an exception
+	// covers: buildView mounts the read-only binds after the read-write ones, so the nested bind wins.
+	var protect func(dir string)
+	protect = func(dir string) {
+		for _, k := range byParent[dir] {
+			switch {
+			case anyMatch(hide, k.Rel):
+				// Never reached: a folder with a hidden path below is not bound whole.
+			case k.Dir && covers(exceptions, k.Rel):
+				p.Read = append(p.Read, k.Rel)
+			case !k.Dir && anyMatch(exceptions, k.Rel):
+				p.Read = append(p.Read, k.Rel)
+			case k.Dir:
+				protect(k.Rel)
+			}
+		}
+	}
 	var plan func(e viewEntry)
 	plan = func(e viewEntry) {
 		if e.Rel != "." && anyMatch(hide, e.Rel) {
@@ -69,6 +87,8 @@ func planView(entries []viewEntry, hide, read, write []string) viewPlan {
 		}
 		if !e.Dir {
 			switch {
+			case anyMatch(exceptions, e.Rel):
+				p.Read = append(p.Read, e.Rel)
 			case anyMatch(write, e.Rel):
 				p.Write = append(p.Write, e.Rel)
 			case anyMatch(read, e.Rel):
@@ -77,8 +97,13 @@ func planView(entries []viewEntry, hide, read, write []string) viewPlan {
 			return
 		}
 		hiddenBelow := below(e.Rel, func(k viewEntry) bool { return anyMatch(hide, k.Rel) })
+		if !hiddenBelow && covers(exceptions, e.Rel) {
+			p.Read = append(p.Read, e.Rel)
+			return
+		}
 		if !hiddenBelow && covers(write, e.Rel) {
 			p.Write = append(p.Write, e.Rel)
+			protect(e.Rel)
 			return
 		}
 		writableBelow := below(e.Rel, func(k viewEntry) bool { return anyMatch(write, k.Rel) })
@@ -92,6 +117,40 @@ func planView(entries []viewEntry, hide, read, write []string) viewPlan {
 	}
 	plan(viewEntry{Rel: ".", Dir: true})
 	return p
+}
+
+// readExceptions are the read patterns that name a path inside a writable pattern (aiac-intent, the writable .git
+// scope): `.git/hooks/**` and `.git/config` with `.git/**` writable. Inside the writable folder they stay
+// read-only, so a command that may change the repository's data cannot plant a hook or change its config. A read
+// pattern with no literal folder (`**`, `**/*.md`) is no exception: it is the task's read grant, and a write grant
+// beats it, as before.
+func readExceptions(read, write []string) []string {
+	var out []string
+	for _, r := range read {
+		lit := literalPrefix(r)
+		if lit == "" {
+			continue
+		}
+		for _, w := range write {
+			if w != "" && w != r && scopeMatch(w, lit) {
+				out = append(out, r)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// literalPrefix is the segments of pattern before its first segment with a wildcard, slash-joined.
+func literalPrefix(pattern string) string {
+	var lit []string
+	for _, seg := range strings.Split(strings.Trim(pattern, "/"), "/") {
+		if strings.ContainsAny(seg, "*?[") {
+			break
+		}
+		lit = append(lit, seg)
+	}
+	return strings.Join(lit, "/")
 }
 
 // parentOf is the folder of rel, "." for an entry at the root.
