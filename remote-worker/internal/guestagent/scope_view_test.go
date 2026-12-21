@@ -80,3 +80,45 @@ func TestCoversNeedsAPatternForEverythingInTheFolder(t *testing.T) {
 		}
 	}
 }
+
+// A repository's git folder, for the writable .git scope (aiac-intent #271).
+var gitEntries = []viewEntry{
+	{".env", false}, {".git", true}, {".git/HEAD", false}, {".git/config", false}, {".git/index", false},
+	{".git/hooks", true}, {".git/hooks/pre-commit.sample", false}, {".git/objects", true},
+	{".git/objects/ab", true}, {".git/objects/ab/cdef", false}, {".git/refs", true}, {".git/refs/heads", true},
+	{".git/refs/heads/main", false}, {"README.md", false}, {"parser.py", false},
+}
+
+func TestPlanViewOfAHistoryWritingCallBindsGitWholeAndItsHooksAndConfigReadOnly(t *testing.T) {
+	// A granted `git commit`: the repository's data is writable, so the commit outlives the call; its hooks and
+	// its config are bound read-only on top, after the read-write bind.
+	p := planView(gitEntries, []string{"**/.env*"}, []string{"**", ".git/hooks/**", ".git/config"},
+		[]string{"parser.py", "README.md", ".git/**"})
+	want := viewPlan{
+		Whiteouts: []string{".env"},
+		Write:     []string{".git", "README.md", "parser.py"},
+		Read:      []string{".git/config", ".git/hooks"},
+	}
+	if !reflect.DeepEqual(p, want) {
+		t.Fatalf("plan = %+v\nwant %+v", p, want)
+	}
+}
+
+func TestPlanViewOfAnotherCallKeepsGitReadOnly(t *testing.T) {
+	p := planView(gitEntries, []string{"**/.env*"}, []string{"**"}, []string{"parser.py", "README.md"})
+	want := viewPlan{
+		Whiteouts: []string{".env"},
+		Write:     []string{"README.md", "parser.py"},
+		Read:      []string{".git"},
+	}
+	if !reflect.DeepEqual(p, want) {
+		t.Fatalf("plan = %+v\nwant %+v", p, want)
+	}
+}
+
+func TestAReadGrantWithNoLiteralFolderIsNoException(t *testing.T) {
+	// `**` names no path inside a writable pattern: the write grant beats it, as before.
+	if got := readExceptions([]string{"**", "**/*.md", ".git/hooks/**", "docs/**"}, []string{".git/**", "parser.py"}); !reflect.DeepEqual(got, []string{".git/hooks/**"}) {
+		t.Fatalf("exceptions = %v", got)
+	}
+}
