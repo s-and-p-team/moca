@@ -317,9 +317,14 @@ in a scoped microVM may run code that Sentry cannot read, because the VM holds o
 
 **How it is built.**
 
-- **The harness** gives the turn's sandbox its tier (`TurnSandbox.tier`), and a `bash` call on a tier of
+- **The harness** gives the turn's sandbox its tier (`TurnSandbox.tier`), and every call on a tier of
   `SH_SENTRY_SCOPED_TIERS` (comma-separated, default `microvm`; the container tier, which ignores a scope, never
-  counts) sends `"scoped": true` with its decision request (`scopedTier`, `harness/src/sentry-extension.ts`).
+  counts) sends `"scoped": true` with its decision request (`scopedTier`, `harness/src/sentry-extension.ts`), so
+  Sentry records its scope (aiac-intent #269). The list only says which tiers apply a scope. Whether Sentry relaxes
+  a scoped `bash` call (below) is its own setting, `scoped_code` (aiac-intent #272): `allow` by default
+  (`SH_SENTRY_SCOPED_CODE` on the service), or `ask` for a session with `ibac owner-setting --scoped-code ask`, so
+  a script asks at the gate as on the container tier. Emptying `SH_SENTRY_SCOPED_TIERS` no longer turns the
+  relaxation off; it stops marking the calls as scoped.
 - **Sentry's service** (aiac-intent `592680e`, `d92b4f6`): for a scoped `bash` call, an ask whose only cause is
   an opaque form (an interpreter, a script file, a wrapper, a heredoc; every refused part of the command must be
   one) is allowed, with the call's scope, and the decision log records the allow: "the part

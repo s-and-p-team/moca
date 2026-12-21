@@ -39,10 +39,11 @@ export const SENTRY_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Whether calls on the sandbox tier `tier` run in a scoped microVM (#253): the tiers of SH_SENTRY_SCOPED_TIERS
- * (comma-separated; default `microvm`), whose worker builds each call's view from its scope. Sentry then allows a
- * bash call it can only refuse because it cannot read the code (an interpreter, a script): the VM holds only what the
- * task allows. The container tier ignores a scope, so it is never scoped.
+ * Whether calls on the sandbox tier `tier` run in a scoped microVM: the tiers of SH_SENTRY_SCOPED_TIERS
+ * (comma-separated; default `microvm`), whose worker builds each call's view from its scope. Each of their calls is
+ * marked scoped, so Sentry records its scope (aiac-intent #269). Whether Sentry also lets a scoped bash call run code
+ * it cannot read (an interpreter, a script; #253) is Sentry's own `scoped_code` setting (aiac-intent #272), not this
+ * list. The container tier ignores a scope, so it is never scoped.
  */
 export function scopedTier(
   tier: string | undefined,
@@ -284,7 +285,8 @@ export function sentryExtension(opts: {
   fetchImpl?: typeof fetch;
   /** Where an allowed call's scope goes, for the sandbox's operations (#248, #249). Omitted: dropped. */
   scopes?: ScopeBoard;
-  /** The calls run in a scoped microVM (`scopedTier`), so Sentry may allow code it cannot read (#253). */
+  /** The calls run in a scoped microVM (`scopedTier`): Sentry records their scope, and its `scoped_code` setting
+   * decides whether a bash call may run code it cannot read there (#253, aiac-intent #272). */
   scoped?: boolean;
   /**
    * Moca's approval gate for Sentry's asks (#262): the turn's capture, the session the `gate-request` entry
@@ -332,8 +334,9 @@ export function sentryExtension(opts: {
           toolCallId: event.toolCallId,
           input: event.input,
           cwd: opts.cwd,
-          // Only a bash call is relaxed, and only when its scope reaches the VM: the board must be there.
-          scoped: opts.scoped === true && opts.scopes !== undefined && event.toolName === 'bash',
+          // Every call on a scoped tier is marked, when its scope reaches the VM (the board must be there). Sentry
+          // relaxes only a bash call, and only when its `scoped_code` setting allows it (aiac-intent #272).
+          scoped: opts.scoped === true && opts.scopes !== undefined,
           asks: gate !== undefined,
         },
         opts.fetchImpl,

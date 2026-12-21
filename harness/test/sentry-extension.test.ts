@@ -421,7 +421,7 @@ describe('read-only and writable scopes (aiac-intent #249)', () => {
   });
 });
 
-describe('a scoped microVM tier (#253)', () => {
+describe('a scoped microVM tier (#253, aiac-intent #272)', () => {
   it('is the microvm tier by default, never the container tier', () => {
     expect(scopedTier('microvm', {})).toBe(true);
     expect(scopedTier('container', {})).toBe(false);
@@ -447,7 +447,7 @@ describe('a scoped microVM tier (#253)', () => {
     expect((service.seen[0]!.body as { scoped?: boolean }).scoped).toBe(true);
   });
 
-  it('does not send scoped for a file tool, off a scoped tier, or with no scope board', async () => {
+  it('sends scoped: true for a file tool on a scoped tier too (aiac-intent #272)', async () => {
     const service = await fakeService(json(200, { decision: 'allow', reason: 'ok' }));
     const scoped = register(
       sentryExtension({
@@ -458,6 +458,11 @@ describe('a scoped microVM tier (#253)', () => {
       }),
     );
     await scoped!({ toolName: 'write', input: { path: 'a', content: 'x' } }, ctx);
+    expect((service.seen[0]!.body as { scoped?: boolean }).scoped).toBe(true);
+  });
+
+  it('does not send scoped off a scoped tier, or with no scope board', async () => {
+    const service = await fakeService(json(200, { decision: 'allow', reason: 'ok' }));
     const unscoped = register(
       sentryExtension({
         cwd: '/workspace',
