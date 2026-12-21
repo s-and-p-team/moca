@@ -42,7 +42,20 @@ import { budgetVoterExtension, branchSpend, resolveBudgetLimit } from './budget-
 import { AMBIENT_KEY_SENTINEL } from './ambient-sentinel.js';
 import { toolChoiceExtension } from './tool-choice-extension.js';
 import { promptCacheExtension } from './prompt-cache-extension.js';
-import { ScopeBoard, scopedTier, sentryExtension } from './sentry-extension.js';
+import {
+  readSentrySettings,
+  ScopeBoard,
+  scopedTier,
+  sendAnswer,
+  sentryExtension,
+} from './sentry-extension.js';
+import {
+  GateDecisionError,
+  planSentryGate,
+  SentryGateCapture,
+  type SentryGateRequest,
+} from './sentry-gate.js';
+import { computeGateState, type Decision as GateDecisionInput } from './gate.js';
 // Type-only import (erased at compile time) so it is safe against the run-leaf↔run-turn value
 // cycle: run-leaf.ts imports values from run-turn.js, but a `import type` adds no runtime edge.
 import type { LeafUsage } from './run-leaf.js';
@@ -1085,6 +1098,12 @@ export interface TurnResult {
    * `failed: budget`; `/v1/turn` reports it and keeps the response it did get.
    */
   budgetExceeded?: boolean;
+  /**
+   * Sentry asked the user about a call (#262): the turn stopped at Moca's approval gate, `stopReason` is
+   * 'paused', and the next turn answers it with `gateDecision`. Also a turn sent to a session whose
+   * Sentry gate is still open, which runs nothing.
+   */
+  gate?: SentryGateRequest;
 }
 
 /**
@@ -1360,6 +1379,13 @@ export interface ExecuteTurnInput {
    * would report it in its own shape. Absent ⇒ no gate tool, exactly as before.
    */
   gate?: { capture: GateCapture; nextGateId: number };
+  /**
+   * The user's answer to the session's pending Sentry gate (#262): Moca's gate decision, approve or
+   * reject. With no prompt, the turn continues with Moca's continuation of the answer.
+   */
+  gateDecision?: GateDecisionInput;
+  /** Internal: the prompt is Moca's continuation after a gate, so it is not sent to Sentry as a user turn. */
+  continuation?: boolean;
 }
 
 /**
@@ -1383,6 +1409,28 @@ export async function executeTurn(input: ExecuteTurnInput): Promise<TurnResult> 
   // a pod list, N `lease.load()`s and an acquire/release on the way to failing. Ordering is the whole
   // fix; `turnErrorStatus` already prefers the 404, it just never got the chance to.
   const opened = await openTurnSession(input, cwd);
+
+  // Sentry's gate (#262), before the lease: a session held at the gate runs nothing, and the user's answer
+  // reaches the service before the agent does.
+  const sentry = readSentrySettings();
+  if (!sentry && input.gateDecision) {
+    throw new GateDecisionError('the session has no pending Sentry gate');
+  }
+  if (sentry) {
+    const sessionId = opened.sessionManager.getSessionId();
+    const plan = await planSentryGate(
+      opened.sessionManager as never,
+      { prompt: input.prompt, decision: input.gateDecision },
+      (askId, decision) => sendAnswer(sentry, { sessionId, askId, decision }),
+    );
+    if (plan.kind === 'paused') {
+      return { sessionId, response: '', stopReason: 'paused', gate: plan.gate };
+    }
+    // The decision entry is durable before the agent runs: a turn that fails later must not reopen a gate
+    // the service has already learned the answer of.
+    if (input.gateDecision) await opened.backend.flush();
+    input = { ...input, prompt: plan.prompt, continuation: !plan.userPrompt };
+  }
 
   // The lease lifecycle stays HERE rather than in executeTurnCore so that every exit path returns it:
   // a normal return, a throw, and an abort (input.signal → session.abort(), which resolves the prompt
@@ -1590,6 +1638,8 @@ async function executeTurnCore(
   const capacity = createCapacityLatch();
   // The scopes Sentry gives this turn's bash calls, from its hook to the sandbox's Exec (#248).
   const scopes = new ScopeBoard();
+  // Sentry's ask of this turn, from its hook to the result (#262).
+  const sentryGate = new SentryGateCapture();
   const extensionFactories = [
     flushExtension(backend),
     // Null sandbox ⇒ no extension ⇒ Pi's built-in tools run locally.
@@ -1644,6 +1694,17 @@ async function executeTurnCore(
       cwd: sandbox ? sandbox.podCwd : cwd,
       scopes,
       scoped: scopedTier(sandbox?.tier),
+      // Only with Sentry on: off, the stack is exactly as before.
+      ...(readSentrySettings()
+        ? {
+            gate: {
+              capture: sentryGate,
+              sink: sessionManager,
+              nextGateId: computeGateState(sessionManager.getEntries()).nextGateId,
+            },
+          }
+        : {}),
+      sendPrompt: input.continuation !== true,
     }),
   );
 
@@ -1708,6 +1769,11 @@ async function executeTurnCore(
         }
       }
     }
+    // Sentry's ask ended the run at the gate (#262): the abort was the extension's, not a failure.
+    if (sentryGate.gate) {
+      stopReason = 'paused';
+      errorMessage = undefined;
+    }
   }
 
   await backend.flush();
@@ -1739,6 +1805,7 @@ async function executeTurnCore(
     ...(errorMessage ? { errorMessage } : {}),
     ...(usage ? { usage } : {}),
     ...(budgetExceeded ? { budgetExceeded: true } : {}),
+    ...(sentryGate.gate ? { gate: sentryGate.gate } : {}),
   };
 }
 
@@ -1763,6 +1830,13 @@ export async function runTurn(
   prompt: string,
   sessionId?: string,
   config?: TurnConfig,
+  gateDecision?: GateDecisionInput,
 ): Promise<TurnResult> {
-  return executeTurn({ prompt, sessionId, config, createIfAbsent: false });
+  return executeTurn({
+    prompt,
+    sessionId,
+    config,
+    createIfAbsent: false,
+    ...(gateDecision ? { gateDecision } : {}),
+  });
 }

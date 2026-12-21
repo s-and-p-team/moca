@@ -1,4 +1,6 @@
 import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
+import { GATE_REQUEST_ENTRY_TYPE } from './gate.js';
+import { sentryGateRequest, SentryAnswerError, type SentryGateCapture } from './sentry-gate.js';
 
 /**
  * Sentry's check of each tool call, before the call goes to the sandbox.
@@ -14,6 +16,11 @@ import type { ExtensionFactory } from '@earendil-works/pi-coding-agent';
  * and the reason goes to the model as the tool's error: a deny gives the service's reason; no
  * answer in SH_SENTRY_TIMEOUT_MS, an HTTP error, or a body that is not a decision gives
  * UNDECIDED. Sentry fails closed: a call that it could not decide never runs.
+ *
+ * With a gate (#262, `sentry-gate.ts`), the calls are sent with `asks: true`: a call Sentry would ask the
+ * user about comes back as an ask. It is blocked with Sentry's reason, a durable `gate-request` entry opens
+ * Moca's approval gate, and the run is aborted once the blocked call's result is in the session, so the
+ * turn ends at the gate whatever the model would do next. A later ask of the same turn is blocked too.
  *
  * `tool_call` is the hook for this: `{block, reason}` is the loop-control result Pi gives an
  * extension, and later handlers see earlier mutations of `event.input`, so the caller registers
@@ -81,7 +88,12 @@ export function readSentrySettings(env: NodeJS.ProcessEnv = process.env): Sentry
  */
 export type Scope = { hide: string[]; read?: string[]; write?: string[] };
 
-type Decision = { block: true; reason: string } | { scope?: Scope };
+type Decision =
+  { block: true; reason: string } | { ask: { askId: string; reason: string } } | { scope?: Scope };
+
+/** What the agent reads in the blocked call's result when Sentry asked the user. */
+export const ASKED_NOTE =
+  'Sentry has asked the user about this call, and the turn stops until the user answers.';
 
 /**
  * The scopes of the bash calls Sentry allowed in one turn, keyed by the command, for the sandbox's bash
@@ -158,6 +170,8 @@ export async function askSentry(
     input: unknown;
     cwd: string;
     scoped?: boolean;
+    /** The harness can ask the user at its gate (#262): an ask comes back as an ask, not a deny. */
+    asks?: boolean;
   },
   fetchImpl: typeof fetch = fetch,
 ): Promise<Decision> {
@@ -172,6 +186,7 @@ export async function askSentry(
         cwd: call.cwd,
         ...(call.toolCallId ? { tool_call_id: call.toolCallId } : {}),
         ...(call.scoped ? { scoped: true } : {}),
+        ...(call.asks ? { asks: true } : {}),
       }),
       signal: AbortSignal.timeout(settings.timeoutMs),
     });
@@ -183,6 +198,7 @@ export async function askSentry(
       decision?: unknown;
       reason?: unknown;
       scope?: unknown;
+      ask_id?: unknown;
     };
     if (body.decision === 'allow') {
       const scope = readScope(body.scope);
@@ -191,6 +207,16 @@ export async function askSentry(
         return { block: true, reason: UNDECIDED };
       }
       return scope && hasScope(scope) ? { scope } : {};
+    }
+    if (
+      call.asks &&
+      body.decision === 'ask' &&
+      typeof body.ask_id === 'string' &&
+      body.ask_id !== '' &&
+      typeof body.reason === 'string' &&
+      body.reason !== ''
+    ) {
+      return { ask: { askId: body.ask_id, reason: body.reason } };
     }
     if (body.decision === 'deny' && typeof body.reason === 'string' && body.reason !== '') {
       return { block: true, reason: body.reason };
@@ -224,6 +250,33 @@ export async function sendTurn(
   return false;
 }
 
+/**
+ * Send the user's answer to an ask (`POST <url>/v1/sessions/<id>/answers`). Throws SentryAnswerError when the
+ * service did not take it: the gate then stays open, so the answer can be sent again.
+ */
+export async function sendAnswer(
+  settings: SentrySettings,
+  answer: { sessionId: string; askId: string; decision: 'allow' | 'deny' },
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  let status: number;
+  try {
+    const response = await fetchImpl(
+      `${settings.url}/v1/sessions/${encodeURIComponent(answer.sessionId)}/answers`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${settings.token}` },
+        body: JSON.stringify({ ask_id: answer.askId, decision: answer.decision }),
+        signal: AbortSignal.timeout(settings.timeoutMs),
+      },
+    );
+    status = response.status;
+  } catch (error) {
+    throw new SentryAnswerError(`Sentry did not take the answer: ${(error as Error).name}`);
+  }
+  if (status !== 200) throw new SentryAnswerError(`Sentry did not take the answer: HTTP ${status}`);
+}
+
 /** The extension; `cwd` is the working directory the tools run in (the sandbox's). */
 export function sentryExtension(opts: {
   cwd: string;
@@ -233,12 +286,35 @@ export function sentryExtension(opts: {
   scopes?: ScopeBoard;
   /** The calls run in a scoped microVM (`scopedTier`), so Sentry may allow code it cannot read (#253). */
   scoped?: boolean;
+  /**
+   * Moca's approval gate for Sentry's asks (#262): the turn's capture, the session the `gate-request` entry
+   * goes to, and the gate id it takes. Omitted: an ask is a deny, as before.
+   */
+  gate?: {
+    capture: SentryGateCapture;
+    sink: { appendCustomEntry(customType: string, data?: unknown): string };
+    nextGateId: number;
+  };
+  /** False when the turn's prompt is Moca's continuation after a gate, not the user's words. Default true. */
+  sendPrompt?: boolean;
 }): ExtensionFactory {
   // Read when the turn is built, so a refused value throws out of the turn rather than at a call.
   const settings = opts.settings === undefined ? readSentrySettings() : opts.settings;
+  const gate = opts.gate;
   return (pi) => {
     if (!settings) return;
+    // The asked call: the run is aborted once its result (Sentry's reason) is in the session. Aborting in the
+    // `tool_call` hook itself would replace that result with "Operation aborted".
+    let askedCallId: string | undefined;
+    pi.on('tool_execution_end', async (event, ctx) => {
+      if (askedCallId !== undefined && event.toolCallId === askedCallId) {
+        askedCallId = undefined;
+        ctx.abort();
+      }
+    });
     pi.on('before_agent_start', async (event, ctx) => {
+      // Moca's own continuation is not a user turn: the user's answer reached the service on its own path.
+      if (opts.sendPrompt === false) return undefined;
       await sendTurn(
         settings,
         { sessionId: ctx.sessionManager.getSessionId(), prompt: event.prompt, cwd: opts.cwd },
@@ -258,9 +334,25 @@ export function sentryExtension(opts: {
           cwd: opts.cwd,
           // Only a bash call is relaxed, and only when its scope reaches the VM: the board must be there.
           scoped: opts.scoped === true && opts.scopes !== undefined && event.toolName === 'bash',
+          asks: gate !== undefined,
         },
         opts.fetchImpl,
       );
+      if ('ask' in decision) {
+        if (!gate) return { block: true, reason: decision.ask.reason }; // Not reached: no ask without `asks`.
+        if (gate.capture.gate) {
+          // One gate at a time: a second ask of the turn waits for the first answer.
+          return { block: true, reason: `${decision.ask.reason} ${ASKED_NOTE}` };
+        }
+        const request = sentryGateRequest(gate.nextGateId, decision.ask, {
+          tool: event.toolName,
+          input: event.input,
+        });
+        gate.capture.gate = request;
+        gate.sink.appendCustomEntry(GATE_REQUEST_ENTRY_TYPE, request);
+        askedCallId = event.toolCallId;
+        return { block: true, reason: `${decision.ask.reason} ${ASKED_NOTE}` };
+      }
       if ('block' in decision) return decision;
       const command = (event.input as { command?: unknown }).command;
       if (decision.scope && event.toolName === 'bash' && typeof command === 'string') {

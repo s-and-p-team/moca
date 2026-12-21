@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { TurnRegistry, withTimeout, type ActiveTurn } from '@moca/harness/turn-registry';
 import { runTurn, executeTurn, type TurnConfig, type TurnResult } from '@moca/harness/run-turn';
 import { terminalFrame, type TurnStreamFrame } from '@moca/harness/turn-stream';
+import { validateDecision, type Decision as GateDecision } from '@moca/harness/gate';
 import { forLog } from '@moca/harness/sandbox-affinity';
 import {
   runLeaf,
@@ -314,7 +315,7 @@ async function handleTurn(req: IncomingMessage, res: ServerResponse): Promise<vo
     return;
   }
 
-  let parsed: { sessionId?: string; prompt?: string; detachable?: unknown };
+  let parsed: { sessionId?: string; prompt?: string; detachable?: unknown; gateDecision?: unknown };
   try {
     parsed = JSON.parse(body);
   } catch {
@@ -322,8 +323,21 @@ async function handleTurn(req: IncomingMessage, res: ServerResponse): Promise<vo
     return;
   }
 
-  const { sessionId, prompt } = parsed;
-  if (!prompt) {
+  const { sessionId } = parsed;
+  // The user's answer at Sentry's gate (#262): Moca's gate decision. With it, the prompt is optional.
+  let gateDecision: GateDecision | undefined;
+  if (parsed.gateDecision !== undefined) {
+    const checked = validateDecision(parsed.gateDecision);
+    if (!checked.ok) {
+      res
+        .writeHead(400, JSON_HEADERS)
+        .end(JSON.stringify({ error: 'invalid_gate_decision', message: checked.error }));
+      return;
+    }
+    gateDecision = checked.value;
+  }
+  const prompt = parsed.prompt ?? '';
+  if (!prompt && !gateDecision) {
     res.writeHead(400, JSON_HEADERS).end(JSON.stringify({ error: 'prompt_required' }));
     return;
   }
@@ -388,8 +402,13 @@ async function handleTurn(req: IncomingMessage, res: ServerResponse): Promise<vo
       return;
     }
   }
+  if (detachable && gateDecision) {
+    // A gate's answer is short and the caller waits for it: it runs attached.
+    res.writeHead(400, JSON_HEADERS).end(JSON.stringify({ error: 'gate_decision_not_detachable' }));
+    return;
+  }
   if (detachable) return handleDetachableTurn(prompt, auth!, deps, res);
-  if (wantsStream) return handleTurnStream(prompt, sessionId, auth, deps, req, res);
+  if (wantsStream) return handleTurnStream(prompt, sessionId, auth, deps, req, res, gateDecision);
 
   try {
     if (auth) {
@@ -408,6 +427,7 @@ async function handleTurn(req: IncomingMessage, res: ServerResponse): Promise<vo
           createIfAbsent: true,
           configRef: auth.configRef,
           onPlacement: (p) => (placement = p),
+          ...(gateDecision ? { gateDecision } : {}),
         });
         res.writeHead(200, JSON_HEADERS).end(JSON.stringify(result));
       } finally {
@@ -418,7 +438,9 @@ async function handleTurn(req: IncomingMessage, res: ServerResponse): Promise<vo
       }
       return;
     }
-    const result = await runTurn(prompt, sessionId, buildConfig());
+    const result = gateDecision
+      ? await runTurn(prompt, sessionId, buildConfig(), gateDecision)
+      : await runTurn(prompt, sessionId, buildConfig());
     res.writeHead(200, JSON_HEADERS).end(JSON.stringify(result));
   } catch (err) {
     const status = turnErrorStatus(err);
@@ -429,7 +451,7 @@ async function handleTurn(req: IncomingMessage, res: ServerResponse): Promise<vo
     else if (status === 400 || status === 503) logTurnRefusal('turn', status, sessionId, err);
     res.writeHead(status, turnErrorHeaders(status, err)).end(
       JSON.stringify({
-        error: turnErrorCode(status),
+        error: turnErrorCode(status, err),
         ...turnErrorMessage(status, err),
         ...(sessionId ? { sessionId } : {}),
       }),
@@ -541,6 +563,10 @@ export function turnErrorMessage(status: number, err: unknown): { message?: stri
 }
 
 export function turnErrorStatus(err: unknown): number {
+  // Sentry's gate (#262): a decision that answers no pending gate is refused as it is; an answer the
+  // policy service did not take leaves the gate open, and the same decision can be sent again.
+  if (err instanceof Error && err.name === 'GateDecisionError') return 422;
+  if (err instanceof Error && err.name === 'SentryAnswerError') return 503;
   // Misconfigured model, not a server fault: the deployment's SH_MODEL* names an id the pi-ai
   // registry does not know, an unknown provider, or an unknown or unimplemented protocol. Like
   // the 422 below, nothing a retry fixes — the operator changes the knobs — and unlike a 500 it
@@ -566,7 +592,9 @@ export function turnErrorStatus(err: unknown): number {
  * rule the control-plane document states for its `internal_error`. The text goes to the server
  * log (see the catch above), not the wire.
  */
-export function turnErrorCode(status: number): string {
+export function turnErrorCode(status: number, err?: unknown): string {
+  if (err instanceof Error && err.name === 'GateDecisionError') return 'gate_decision_refused';
+  if (err instanceof Error && err.name === 'SentryAnswerError') return 'sentry_unavailable';
   if (status === 400) return 'model_config_invalid';
   if (status === 404) return 'session_not_found';
   if (status === 410) return 'config_bundle_not_found';
@@ -677,6 +705,7 @@ async function handleTurnStream(
   deps: ReturnType<typeof turnAuthDeps>,
   req: IncomingMessage,
   res: ServerResponse,
+  gateDecision?: GateDecision,
 ): Promise<void> {
   const ac = new AbortController();
   let clientGone = false;
@@ -710,6 +739,7 @@ async function handleTurnStream(
       ...(auth?.configRef ? { configRef: auth.configRef } : {}),
       onEvent: (f) => writeFrame(f),
       signal: ac.signal,
+      ...(gateDecision ? { gateDecision } : {}),
       onPlacement: (p) => (placement = p),
     });
     // Terminal frame derived from TurnResult — same facts a sync caller reads (§3.4). Not attempted
@@ -724,7 +754,7 @@ async function handleTurnStream(
       else if (status === 400 || status === 503) logTurnRefusal('turn:sse', status, sessionId, err);
       res.writeHead(status, turnErrorHeaders(status, err)).end(
         JSON.stringify({
-          error: turnErrorCode(status),
+          error: turnErrorCode(status, err),
           ...turnErrorMessage(status, err),
           ...(sessionId ? { sessionId } : {}),
         }),
@@ -870,7 +900,7 @@ async function handleDetachableTurn(
       // The sync path's mapping, stable code included.
       res.writeHead(status, turnErrorHeaders(status, err)).end(
         JSON.stringify({
-          error: turnErrorCode(status),
+          error: turnErrorCode(status, err),
           ...turnErrorMessage(status, err),
           sessionId: auth.sessionId,
         }),
