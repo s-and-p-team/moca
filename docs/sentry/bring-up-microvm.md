@@ -474,6 +474,11 @@ starting a large Go program in a restored VM, not reading it (#277).
    trip through the outer hypervisor, so the fixed cost is likely several times what bare metal pays.
 2. **Keep the cache folders out of the overlay** (`__pycache__`, `.pytest_cache`) with a plain tmpfs, so a test
    run does not copy them up.
-3. **The shim's start (about 10 ms):** a shim already parked in the snapshot, or a small one (#277).
-4. **Let Moca's own read-only file operations keep the mark,** so a real session vouches as often as the second
+3. **Let Moca's own read-only file operations keep the mark,** so a real session vouches as often as the second
    replay.
+
+The shim's start stays as it is. A shim parked in the snapshot was built and measured (#277): it woke in about 2
+ms instead of 10, but building the view and the drop and exec took that much longer, so a vouched scoped Exec's
+shim, view and command came to 56.9 ms against 55.4. In a just-restored VM the cost is the first touch of memory,
+and a parked process's pages are faulted back from the snapshot's memory file as it runs, about as a new
+process's are. A smaller shim would save no more, and would mean rewriting the drop in another language.
