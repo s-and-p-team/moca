@@ -45,6 +45,9 @@ type Command struct {
 	NormaliseWorkspace bool
 	// Hide is forwarded to the guest's Request (aiac-intent #248): the paths a per-exec command does not see.
 	Hide []string
+	// WorkspaceNormalised is forwarded to the guest's Request (aiac-intent #276): the pool vouches that no
+	// command ran as root on the workspace since the last scoped command normalised it.
+	WorkspaceNormalised bool
 	// Read and Write are the scope's read-only and writable paths (aiac-intent #249), forwarded with Hide.
 	Read  []string
 	Write []string
@@ -104,6 +107,8 @@ type Sink interface {
 // exactly the bug runner.go's Sink documentation warns about.
 type Result struct {
 	ExitCode      int32
+	// ScopeUs is the guest's End.ScopeUs: a scoped command's steps, in microseconds (aiac-intent #277).
+	ScopeUs map[string]int64
 	DroppedStdout int64
 	DroppedStderr int64
 	// TeardownFailed is the guest's End.TeardownFailed, passed through unchanged.

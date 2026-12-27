@@ -438,13 +438,42 @@ metal per-`Exec` adds about 34 ms per call" (`docs/specs/2026-11-08-sbx-lease-mo
 host an unscoped Exec takes about 180–190 ms (`dur_ms`), so nested virtualization makes an Exec about five times
 dearer, and very likely the mounts and the second process too.
 
+**After aiac-intent #276** (2026-12-27). A scoped Exec walks the workspace once: the ownership pass and the
+listing the plan is made from share one walk. The pass is skipped when the worker vouches that the workspace is as
+the last scoped Exec left it: the worker keeps a per-run mark, set when a scoped Exec ends and cleared before any
+other Exec runs (unscoped, a lease, a failed or aborted one), only where Execs are serialised per run
+(Firecracker); the guest gets it as `Request.WorkspaceNormalised`. The mark is the host's, so a command cannot
+forge it, and a scoped command (the exec identity, no capabilities, a `nodev,nosuid` mount) cannot make what the
+pass fixes. The view's plan splits each pattern and each path once (it was the second cost that grew with the
+workspace), and the guest no longer logs a line per scoped Exec (its log is the serial console: about 4.5 ms).
+With `SH_DIAG_PHASES=1` the worker logs each scoped Exec's steps (`vmpool: scope phases … walk_us= plan_us=
+spec_us= shim_start_us= view_us= command_us= sync_us=`), from the guest's `End.ScopeUs`.
+
+Measured on this host, the same calls (`scope_workload.py` from an Act 3 take, 13 allowed calls, 8 rounds) on fresh
+copies of the take's workspace, the old snapshot (`default.pre-276`) against the new one (ms, added per call,
+median / p95):
+
+| Replay | Before | After |
+| --- | --- | --- |
+| `scope_cost.ts`: scoped and unscoped alternating, as above | 67.1 / 125.9 | 53.8 / 128.6 |
+| `scope_cost_seq.ts`: the scoped calls one after another, as a Sentry-on session runs its bash calls | 56.1 / 98.7 | 40.8 / 91.0 |
+
+The workspace's size decides how much the mark saves: in a generated one of 5,057 entries, a scoped `true` took
+471 ms from send to start without the mark and 207 ms with it (118 ms unscoped); in a 105-entry one, 158 and 140
+ms (106 unscoped). A real session vouches less often than the second replay: Moca's file tools (`read`, `ls`,
+`find`, `grep`, and an edit's access test and read) run unscoped and clear the mark.
+
+The steps of a vouched scoped Exec on the 105-entry workspace (ms, median): walk 11.5, plan 1.2, spec 1.7, the
+shim's start 10.0, the view 4.5, the command 15.8 (the drop, `sh`, the command, its exit), sync 0.1. Reading the
+agent's binary into the snapshot's page cache before it parks did not change the shim's start, so its cost is
+starting a large Go program in a restored VM, not reading it (#277).
+
 **Next steps**, in order:
 
 1. **Measure on bare metal**, Moca's reference host: nested virtualization makes each mount and process start a
-   trip through the outer hypervisor, so the fixed ~32 ms is likely several times what bare metal pays.
-2. **No second process.** Build the view in the guest agent itself, then start the command directly in it,
-   instead of re-executing the agent as the lease shim.
-3. **Walk the workspace once,** or not at all when it has not changed since the last Exec (a generation
-   counter in the workspace): today a scoped Exec walks it twice.
-4. **Keep the cache folders out of the overlay** (`__pycache__`, `.pytest_cache`) with a plain tmpfs, so a test
+   trip through the outer hypervisor, so the fixed cost is likely several times what bare metal pays.
+2. **Keep the cache folders out of the overlay** (`__pycache__`, `.pytest_cache`) with a plain tmpfs, so a test
    run does not copy them up.
+3. **The shim's start (about 10 ms):** a shim already parked in the snapshot, or a small one (#277).
+4. **Let Moca's own read-only file operations keep the mark,** so a real session vouches as often as the second
+   replay.

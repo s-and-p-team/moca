@@ -2,9 +2,11 @@ package vmpool
 
 import (
 	"bufio"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -48,6 +50,22 @@ func init() {
 // four slots -- resume_us carrying VMResume, say, which otherwise leaves both packages
 // green (confirmed by mutation). It matters most on resume_us, whose unchanged whole-phase
 // meaning is this decomposition's compatibility claim.
+// logScopePhases emits one line per scoped Exec, after its phases line: the guest's own steps for the
+// command's view (aiac-intent #277), in microseconds, by name, and whether the pool vouched that the workspace
+// was normalised (#276).
+func logScopePhases(key string, vouched bool, us map[string]int64) {
+	names := make([]string, 0, len(us))
+	for k := range us {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for _, k := range names {
+		fmt.Fprintf(&b, " %s_us=%d", k, us[k])
+	}
+	phaseLog("vmpool: scope phases workspace_key=%q vouched=%t%s", key, vouched, b.String())
+}
+
 func logPhases(ph *Phases) {
 	if phaseLog == nil {
 		return

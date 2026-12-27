@@ -27,6 +27,12 @@ type runPool struct {
 
 	lastExec time.Time
 	parked   bool
+	// normalised is true when the workspace is as the last scoped per-Exec command left it (aiac-intent #276):
+	// that command's guest normalised it, and no other Exec has run on it since. It is cleared before every Exec
+	// runs and set only after a scoped one ends, so a VM that dies mid-command leaves it false. Kept only where
+	// Execs are serialised per run (Firecracker); a new run, as after a workspace reset, starts with it false.
+	// Guarded by pool.mu.
+	normalised bool
 	// leaseEnded is set when the run's lease ends (endLeaseLocked) and cleared by the next
 	// acquire, which attributes its cold start to ColdLeaseEnded. Dropping the run drops it.
 	leaseEnded bool

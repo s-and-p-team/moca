@@ -151,6 +151,7 @@ func runOverConn(ctx context.Context, rw io.ReadWriteCloser, c Command, out Sink
 				}, &guestError{msg: e.Error}
 			}
 			return Result{
+				ScopeUs:        e.ScopeUs,
 				ExitCode:       e.ExitCode,
 				DroppedStdout:  e.DroppedStdout,
 				DroppedStderr:  e.DroppedStderr,
@@ -192,19 +193,20 @@ func guestTimedOut(err error) bool {
 // did, plus error_end, which an older agent ignores.
 func guestRequest(c Command, capBytes int64, now time.Time) ga.Request {
 	req := ga.Request{
-		Command:            c.Command,
-		TimeoutS:           c.TimeoutS,
-		Streaming:          c.Streaming,
-		CapBytes:           capBytes,
-		HasStdin:           len(c.Stdin) > 0,
-		HostUnixNanos:      now.UnixNano(),
-		Lease:              c.Lease,
-		NormaliseWorkspace: c.NormaliseWorkspace,
-		CacheDropAfterS:    c.CacheDropAfterS,
-		FPROrder:           c.FPROrder,
-		Hide:               c.Hide,
-		Read:               c.Read,
-		Write:              c.Write,
+		Command:             c.Command,
+		TimeoutS:            c.TimeoutS,
+		Streaming:           c.Streaming,
+		CapBytes:            capBytes,
+		HasStdin:            len(c.Stdin) > 0,
+		HostUnixNanos:       now.UnixNano(),
+		Lease:               c.Lease,
+		NormaliseWorkspace:  c.NormaliseWorkspace,
+		CacheDropAfterS:     c.CacheDropAfterS,
+		FPROrder:            c.FPROrder,
+		Hide:                c.Hide,
+		Read:                c.Read,
+		Write:               c.Write,
+		WorkspaceNormalised: c.WorkspaceNormalised,
 		// Always: an agent that knows it answers an error with an End carrying the Exec's
 		// figures (#1117); an older one ignores the key and sends KindError, read above.
 		ErrorEnd: true,
