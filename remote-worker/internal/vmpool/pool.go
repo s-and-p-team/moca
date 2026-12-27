@@ -506,6 +506,15 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 			}
 			return Result{}, p.processesNotEnabled(key, e.Kind, mode)
 		}
+		if mode != ModePerExec {
+			// A lease's commands are not scoped per call: the workspace's normalised mark (aiac-intent #276) does
+			// not survive them.
+			p.mu.Lock()
+			if rp := p.runs[key]; rp != nil {
+				rp.normalised = false
+			}
+			p.mu.Unlock()
+		}
 		switch {
 		case mode != ModePerExec:
 			// The host's timer stays at the budget's end through the gate wait, the
@@ -613,6 +622,17 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	if vm.Key() != key {
 		return Result{}, fmt.Errorf("%w: popped %q for %q", ErrKeyMismatch, vm.Key(), key)
 	}
+	// The workspace's normalised mark (aiac-intent #276): read for a scoped command, and cleared for every Exec
+	// before it runs, under the per-run gate, so no other Exec can change the workspace between the read and
+	// this command. Only a scoped command that ends sets it again, below.
+	scoped := e.Kind == ExecKindCommand && (len(e.Hide) > 0 || len(e.Read) > 0 || len(e.Write) > 0)
+	vouched := false
+	if p.serialize {
+		p.mu.Lock()
+		vouched = scoped && rp.normalised
+		rp.normalised = false
+		p.mu.Unlock()
+	}
 	t0 = p.clk.Now()
 	resumeErr := vm.Resume(runCtx)
 	if ph != nil {
@@ -651,7 +671,17 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 		Hide:      e.Hide,
 		Read:      e.Read,
 		Write:     e.Write,
+		// The pool's word that the guest may skip the ownership pass (aiac-intent #276).
+		WorkspaceNormalised: vouched,
 	}, out)
+	if phaseLog != nil && len(res.ScopeUs) > 0 {
+		logScopePhases(key, vouched, res.ScopeUs)
+	}
+	if scoped && p.serialize && runErr == nil && !res.Aborted && !res.TeardownFailed {
+		p.mu.Lock()
+		rp.normalised = true // this command's guest normalised the workspace, and it ended
+		p.mu.Unlock()
+	}
 	if ph != nil {
 		ph.Run = p.clk.Now().Sub(t0)
 	}

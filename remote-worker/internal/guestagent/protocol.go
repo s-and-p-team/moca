@@ -79,6 +79,11 @@ type Request struct {
 	// the command's view is an overlay whose other writes are discarded. omitempty, as Hide.
 	Read  []string `json:"read,omitempty"`
 	Write []string `json:"write,omitempty"`
+	// WorkspaceNormalised is the host's word, for a scoped command (aiac-intent #276), that the workspace is
+	// still as the last scoped command left it: that command normalised it, and no command has run as root on it
+	// since. The guest then skips the ownership pass and only lists the workspace. The host keeps the mark, never
+	// the workspace, so a command cannot forge it. omitempty, as Hide.
+	WorkspaceNormalised bool `json:"workspace_normalised,omitempty"`
 	// NormaliseWorkspace asks the guest to normalise the workspace before the
 	// command runs. omitempty for the same compatibility reason as Lease.
 	NormaliseWorkspace bool `json:"normalise_workspace,omitempty"`
@@ -163,9 +168,13 @@ const (
 // CapBytes, PER STREAM — the two caps are independent and only stdout's overflow is a
 // truncation the harness seam can express.
 type End struct {
-	ExitCode      int32 `json:"exit_code"`
-	DroppedStdout int64 `json:"dropped_stdout"`
-	DroppedStderr int64 `json:"dropped_stderr"`
+	ExitCode int32 `json:"exit_code"`
+	// ScopeUs is a scoped command's steps, in microseconds (aiac-intent #277): the remount, the walk, the plan,
+	// the shim's start, the view's build, the command, and the sync after it. omitempty: an unscoped End adds
+	// no key.
+	ScopeUs       map[string]int64 `json:"scope_us,omitempty"`
+	DroppedStdout int64            `json:"dropped_stdout"`
+	DroppedStderr int64            `json:"dropped_stderr"`
 	// TeardownFailed reports that the guest could not tear down the command's state
 	// after it exited. omitempty: a clean teardown adds no key.
 	TeardownFailed bool `json:"teardown_failed,omitempty"`

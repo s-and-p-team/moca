@@ -43,6 +43,43 @@ func planView(entries []viewEntry, hide, read, write []string) viewPlan {
 	if len(read) == 0 && len(write) == 0 {
 		write = []string{"**"}
 	}
+	// The patterns are split once, each path once, and each answer kept (aiac-intent #276): a plan asks about
+	// every entry several times (hidden? an exception? writable? read-only?), and splitting the pattern and the
+	// path again for each question made the plan the costliest step on a large workspace. The rules are
+	// scopeMatch's.
+	segsOf := map[string][]string{}
+	splitRel := func(rel string) []string {
+		if v, ok := segsOf[rel]; ok {
+			return v
+		}
+		v := strings.Split(rel, "/")
+		segsOf[rel] = v
+		return v
+	}
+	matcher := func(patterns []string) func(string) bool {
+		var compiled [][]string
+		for _, p := range patterns {
+			if p != "" {
+				compiled = append(compiled, strings.Split(strings.Trim(p, "/"), "/"))
+			}
+		}
+		memo := map[string]bool{}
+		return func(rel string) bool {
+			if v, ok := memo[rel]; ok {
+				return v
+			}
+			v := false
+			segs := splitRel(rel)
+			for _, c := range compiled {
+				if matchSegments(c, segs) {
+					v = true
+					break
+				}
+			}
+			memo[rel] = v
+			return v
+		}
+	}
 	byParent := map[string][]viewEntry{}
 	for _, e := range entries {
 		byParent[parentOf(e.Rel)] = append(byParent[parentOf(e.Rel)], e)
@@ -50,17 +87,32 @@ func planView(entries []viewEntry, hide, read, write []string) viewPlan {
 	for _, kids := range byParent {
 		sort.Slice(kids, func(i, j int) bool { return kids[i].Rel < kids[j].Rel })
 	}
-	var below func(dir string, f func(viewEntry) bool) bool
-	// below reports whether f holds for any entry under dir, at any depth.
-	below = func(dir string, f func(viewEntry) bool) bool {
-		for _, k := range byParent[dir] {
-			if f(k) || (k.Dir && below(k.Rel, f)) {
-				return true
-			}
-		}
-		return false
-	}
 	exceptions := readExceptions(read, write)
+	isHidden, isException, isWritable, isRead := matcher(hide), matcher(exceptions), matcher(write), matcher(read)
+	// belowMemo reports whether matches holds for any entry under dir, at any depth. Each folder's answer is
+	// worked out once and kept (aiac-intent #276): plan asks it of every folder on its way down, and without the
+	// memo each question walked the folder's whole subtree again, so the plan grew faster than the workspace.
+	belowMemo := func(matches func(string) bool) func(string) bool {
+		memo := map[string]bool{}
+		var below func(dir string) bool
+		below = func(dir string) bool {
+			if v, ok := memo[dir]; ok {
+				return v
+			}
+			v := false
+			for _, k := range byParent[dir] {
+				if matches(k.Rel) || (k.Dir && below(k.Rel)) {
+					v = true
+					break
+				}
+			}
+			memo[dir] = v
+			return v
+		}
+		return below
+	}
+	hiddenUnder := belowMemo(isHidden)
+	writableUnder := belowMemo(isWritable)
 	var p viewPlan
 	// protect binds read-only, on top of a folder bound whole read-write, each entry under dir that an exception
 	// covers: buildView mounts the read-only binds after the read-write ones, so the nested bind wins.
@@ -68,11 +120,11 @@ func planView(entries []viewEntry, hide, read, write []string) viewPlan {
 	protect = func(dir string) {
 		for _, k := range byParent[dir] {
 			switch {
-			case anyMatch(hide, k.Rel):
+			case isHidden(k.Rel):
 				// Never reached: a folder with a hidden path below is not bound whole.
 			case k.Dir && covers(exceptions, k.Rel):
 				p.Read = append(p.Read, k.Rel)
-			case !k.Dir && anyMatch(exceptions, k.Rel):
+			case !k.Dir && isException(k.Rel):
 				p.Read = append(p.Read, k.Rel)
 			case k.Dir:
 				protect(k.Rel)
@@ -81,22 +133,22 @@ func planView(entries []viewEntry, hide, read, write []string) viewPlan {
 	}
 	var plan func(e viewEntry)
 	plan = func(e viewEntry) {
-		if e.Rel != "." && anyMatch(hide, e.Rel) {
+		if e.Rel != "." && isHidden(e.Rel) {
 			p.Whiteouts = append(p.Whiteouts, e.Rel)
 			return
 		}
 		if !e.Dir {
 			switch {
-			case anyMatch(exceptions, e.Rel):
+			case isException(e.Rel):
 				p.Read = append(p.Read, e.Rel)
-			case anyMatch(write, e.Rel):
+			case isWritable(e.Rel):
 				p.Write = append(p.Write, e.Rel)
-			case anyMatch(read, e.Rel):
+			case isRead(e.Rel):
 				p.Read = append(p.Read, e.Rel)
 			}
 			return
 		}
-		hiddenBelow := below(e.Rel, func(k viewEntry) bool { return anyMatch(hide, k.Rel) })
+		hiddenBelow := hiddenUnder(e.Rel)
 		if !hiddenBelow && covers(exceptions, e.Rel) {
 			p.Read = append(p.Read, e.Rel)
 			return
@@ -106,7 +158,7 @@ func planView(entries []viewEntry, hide, read, write []string) viewPlan {
 			protect(e.Rel)
 			return
 		}
-		writableBelow := below(e.Rel, func(k viewEntry) bool { return anyMatch(write, k.Rel) })
+		writableBelow := writableUnder(e.Rel)
 		if !hiddenBelow && !writableBelow && covers(read, e.Rel) {
 			p.Read = append(p.Read, e.Rel)
 			return

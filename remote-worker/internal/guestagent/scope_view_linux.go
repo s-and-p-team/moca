@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -59,23 +58,31 @@ func (a *Agent) runView(req Request, stdin []byte, w *frameWriter) (End, error) 
 		return End{}, errors.New("guest-agent: scope: this guest has no exec identity (lease-v1), so it cannot scope a command")
 	}
 	root := a.opts.WorkDir
+	steps := map[string]int64{} // the command's steps, in microseconds, for the host's timing log (#277)
+	mark := time.Now()
+	step := func(name string) {
+		now := time.Now()
+		steps[name] = now.Sub(mark).Microseconds()
+		mark = now
+	}
 	if err := remountNoDevNoSuid(root); err != nil {
 		return End{}, fmt.Errorf("guest-agent: scope: remount workspace nodev,nosuid: %w", err)
 	}
-	if _, err := normaliseWorkspace(root, lo.UID, lo.GID); err != nil {
-		return End{}, fmt.Errorf("guest-agent: scope: normalise workspace: %w", err)
-	}
-	t0 := time.Now()
+	step("remount")
 	created, err := makeGrantedPaths(root, req.Write, lo.UID, lo.GID)
 	defer func() { removeIfUntouched(root, created) }()
 	if err != nil {
 		return End{}, fmt.Errorf("guest-agent: scope: make the granted paths: %w", err)
 	}
-	entries, err := workspaceEntries(root)
+	// One walk (aiac-intent #276): the ownership pass and the listing the plan is made from. The pass is skipped
+	// when the host vouches that the workspace is as the last scoped command left it (WorkspaceNormalised).
+	entries, err := scopedWorkspaceEntries(root, lo.UID, lo.GID, !req.WorkspaceNormalised)
 	if err != nil {
-		return End{}, fmt.Errorf("guest-agent: scope: list the workspace: %w", err)
+		return End{}, fmt.Errorf("guest-agent: scope: %w", err)
 	}
+	step("walk")
 	plan := planView(entries, req.Hide, req.Read, req.Write)
+	step("plan")
 	dir, err := makeViewDir()
 	if err != nil {
 		return End{}, fmt.Errorf("guest-agent: scope: %w", err)
@@ -85,12 +92,79 @@ func (a *Agent) runView(req Request, stdin []byte, w *frameWriter) (End, error) 
 	if err != nil {
 		return End{}, fmt.Errorf("guest-agent: scope: %w", err)
 	}
-	log.Printf("guest-agent: scope: view planned in %s: %d hidden, %d writable, %d read-only",
-		time.Since(t0), len(plan.Whiteouts), len(plan.Write), len(plan.Read))
+	// No log line here: the guest's log is its serial console, and one line cost each scoped command about 6 ms
+	// (aiac-intent #277). The steps reach the host in End.ScopeUs instead.
+	step("spec")
 	end, runErr := a.runAsExecUserIn(req, stdin, w, spec)
+	ran := time.Now()
+	// The shim's start and its view's build, from the times it left in the view's folder (shimTiming).
+	if t, err := readShimTiming(dir); err == nil && t.Start >= mark.UnixNano() && t.ViewDone >= t.Start && ran.UnixNano() >= t.ViewDone {
+		steps["shim_start"] = (t.Start - mark.UnixNano()) / 1000
+		steps["view"] = (t.ViewDone - t.Start) / 1000
+		steps["command"] = (ran.UnixNano() - t.ViewDone) / 1000
+	} else {
+		steps["shim_and_command"] = ran.Sub(mark).Microseconds()
+	}
+	mark = ran
 	// The command's own writes are in the workspace's page cache; the host's sync ran inside the command's view.
 	unix.Sync()
+	step("sync")
+	end.ScopeUs = steps
 	return end, runErr
+}
+
+// scopedWorkspaceEntries lists every path under root (the #248 store excluded), relative and slash-separated,
+// in one walk; with normalise, the same walk hands each entry of the workspace's own filesystem to uid:gid
+// (normaliseEntry, as normaliseWorkspace does), and a removed device node is not listed. A directory on another
+// filesystem is listed with everything under it, as workspaceEntries lists it, but nothing under it is
+// normalised, as normaliseWorkspace skips it.
+func scopedWorkspaceEntries(root string, uid, gid int, normalise bool) ([]viewEntry, error) {
+	var entries []viewEntry
+	var rootDev uint64
+	first := true
+	foreign := "" // the top of a directory on another filesystem, while the walk is under it
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return fmt.Errorf("list the workspace: %s: %w", p, err)
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == scopeStore {
+			return fs.SkipDir
+		}
+		if normalise {
+			if foreign != "" && !strings.HasPrefix(p, foreign+string(filepath.Separator)) {
+				foreign = ""
+			}
+			if foreign == "" {
+				var st unix.Stat_t
+				if err := unix.Lstat(p, &st); err != nil {
+					return fmt.Errorf("normalise workspace: %s: %w", p, err)
+				}
+				if first {
+					rootDev, first = uint64(st.Dev), false
+				}
+				if uint64(st.Dev) != rootDev {
+					if d.IsDir() {
+						foreign = p
+					}
+				} else if gone, err := normaliseEntry(p, &st, uid, gid); err != nil {
+					return err
+				} else if gone {
+					return nil
+				}
+			}
+		}
+		if rel == "." {
+			return nil
+		}
+		entries = append(entries, viewEntry{Rel: rel, Dir: d.IsDir()})
+		return nil
+	})
+	return entries, err
 }
 
 // workspaceEntries lists every path under root (the #248 store excluded), relative and slash-separated.
@@ -229,6 +303,9 @@ func buildViewFromEnv() error {
 	if p == "" {
 		return nil
 	}
+	defer func() {
+		writeShimTiming(filepath.Dir(p), shimTiming{Start: shimStart.UnixNano(), ViewDone: time.Now().UnixNano()})
+	}()
 	if err := os.Unsetenv(scopeViewEnv); err != nil {
 		return err
 	}
@@ -357,4 +434,34 @@ func (a *Agent) runAsExecUserIn(req Request, stdin []byte, w *frameWriter, spec 
 		attr.Unshareflags |= unix.CLONE_NEWNS
 		return append(env, scopeViewEnv+"="+spec)
 	})
+}
+
+// shimStart is when this process started as the shim (ShimMain), for a scoped command's timing (#277).
+var shimStart = time.Now()
+
+// shimTiming is what the shim leaves in the view's root-only folder for the agent: when it started, and when
+// the view was built, in nanoseconds of the guest's clock.
+type shimTiming struct {
+	Start    int64 `json:"start"`
+	ViewDone int64 `json:"view_done"`
+}
+
+const shimTimingFile = "timing.json"
+
+// writeShimTiming writes t into dir, the view's folder, while the shim is still root; a failure only loses the
+// timing.
+func writeShimTiming(dir string, t shimTiming) {
+	data, err := json.Marshal(t)
+	if err == nil {
+		_ = os.WriteFile(filepath.Join(dir, shimTimingFile), data, 0o600)
+	}
+}
+
+func readShimTiming(dir string) (shimTiming, error) {
+	var t shimTiming
+	data, err := os.ReadFile(filepath.Join(dir, shimTimingFile))
+	if err == nil {
+		err = json.Unmarshal(data, &t)
+	}
+	return t, err
 }
