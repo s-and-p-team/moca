@@ -506,20 +506,19 @@ export function sentryExtension(opts: {
       // is (aiac-intent #283). Only an allowed call: a refused one runs no Exec, so it does not change the task.
       opts.drops?.decided(decision.taskId, decision.drop);
       const command = (event.input as { command?: unknown }).command;
-      if (
-        (decision.scope || decision.grant) &&
-        event.toolName === 'bash' &&
-        typeof command === 'string'
-      ) {
+      // A scope builds the call's view only on a scoped tier (`opts.scoped`): Sentry returns one with every allow,
+      // and a tier left out of SH_SENTRY_SCOPED_TIERS runs its calls with no view. A grant rides every bash call.
+      const scope = opts.scoped === true ? decision.scope : undefined;
+      if ((scope || decision.grant) && event.toolName === 'bash' && typeof command === 'string') {
         // The scope and the grant ride the call's Exec together (aiac-intent #281). A grant on any other tool is
         // dropped: only a bash call reaches the network.
         opts.scopes?.set(command, {
-          ...(decision.scope ? { scope: decision.scope } : {}),
+          ...(scope ? { scope } : {}),
           ...(decision.grant ? { grant: decision.grant } : {}),
         });
       }
-      if (decision.scope && (event.toolName === 'write' || event.toolName === 'edit')) {
-        opts.scopes?.setFile(decision.scope);
+      if (scope && (event.toolName === 'write' || event.toolName === 'edit')) {
+        opts.scopes?.setFile(scope);
       }
       return {};
     });

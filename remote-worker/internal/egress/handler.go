@@ -252,6 +252,20 @@ func (pc *proxyConn) handle(r *http.Request, br *bufio.Reader) bool {
 		pc.p.cfg.interceptor.serve(pc, t, addrs, br, ev)
 		return false
 	}
+	if bh, ok := pc.p.cfg.Credentials.(brokeredHosts); ok && t.connect {
+		// A brokered destination with no credential for this caller now (the filtered policy, no
+		// grant): intercepted all the same, so the request reaches the upstream with the guest's
+		// stand-in instead of failing the guest's TLS on a tunnel. Plain HTTP carries no credential
+		// and is forwarded as before.
+		brokered, err := bh.Brokered(pc.caller, t.host, int(t.port))
+		if err != nil {
+			return refuse(http.StatusServiceUnavailable, DecisionCredentialUnavailable)
+		}
+		if brokered {
+			pc.p.cfg.interceptor.serve(pc, t, addrs, br, ev)
+			return false
+		}
+	}
 	up, err := pc.dial(addrs, t.port)
 	if err != nil {
 		return refuse(http.StatusBadGateway, DecisionUpstreamUnreachable)

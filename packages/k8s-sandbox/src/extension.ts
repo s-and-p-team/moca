@@ -15,7 +15,6 @@ import {
   type DropBox,
   type FileScope,
   type ScopeFor,
-  scopedExec,
   droppingExec,
   createPodEditOps,
   createPodFindOps,
@@ -133,14 +132,16 @@ export function k8sSandboxExtension(opts: {
     pi.registerTool(createReadTool(localCwd, { operations: createPodReadOps(fastExec, ctx) }));
     // A write's and an edit's Execs run in the same view as an allowed bash call (#249): the scope of the
     // latest write or edit Sentry allowed, so a granted path reaches the workspace and nothing else does.
+    // The file written is named writable in that view, and its folder is made with no view (aiac-intent #285):
+    // a new file that only a wildcard of the grant names, in a folder not there yet, reaches the workspace.
     pi.registerTool(
       createWriteTool(localCwd, {
-        operations: createPodWriteOps(scopedExec(fastExec, opts.fileScope), ctx),
+        operations: createPodWriteOps(fastExec, ctx, opts.fileScope),
       }),
     );
     pi.registerTool(
       createEditTool(localCwd, {
-        operations: createPodEditOps(fastExec, ctx, scopedExec(fastExec, opts.fileScope)),
+        operations: createPodEditOps(fastExec, ctx, opts.fileScope),
       }),
     );
     pi.registerTool(createLsTool(localCwd, { operations: createPodLsOps(fastExec, ctx) }));

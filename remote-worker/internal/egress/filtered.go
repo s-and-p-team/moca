@@ -36,7 +36,10 @@ const DefaultFilteredRoot = "/srv/filtered"
 // intercepted request, and a covered one reads two small files: cheap beside the TLS it rides on.
 //
 // With no grant, or none for the host, Lookup returns nothing without touching the store: the
-// request goes out with the stand-in the guest holds.
+// request goes out with the stand-in the guest holds. So that it can (the guest trusts only the
+// interception CA), Brokered tells the proxy to intercept every host:port the run's manifest lists
+// for a brokered credential, granted or not; the interceptor then forwards an uncovered request
+// as the guest sent it, verifying the upstream with the configured roots.
 type FilteredCredentials struct {
 	root string
 
@@ -152,10 +155,41 @@ func (f *FilteredCredentials) Lookup(_ context.Context, c Caller, host string) (
 	return out, nil
 }
 
+// Brokered implements brokeredHosts: whether the run's manifest lists a credential of a brokered
+// file (the same test Lookup applies) for host:port, whatever the caller's grant. A run with no
+// store, or a session id that cannot name one, brokers nothing; a store that exists but cannot be
+// read is an error. The credential's value is not read.
+func (f *FilteredCredentials) Brokered(c Caller, host string, port int) (bool, error) {
+	if !validStoreID(c.SessionID) {
+		return false, nil
+	}
+	m, _, err := f.manifest(c.SessionID)
+	if err != nil {
+		if _, serr := os.Stat(filepath.Join(f.root, c.SessionID, "manifest.json")); errors.Is(serr, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, mc := range m.Credentials {
+		mh, mport, ok := grantHostPort(mc.Host)
+		if !ok || mh != host || mport != port {
+			continue
+		}
+		if brokeredFile(m, mc.File) && mc.Key != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func validStoreID(sessionID string) bool {
+	return sessionID != "" && sessionID != "." && sessionID != ".." && !strings.ContainsAny(sessionID, `/\`)
+}
+
 // manifest reads the session's manifest. A session id that is not one path element is refused, so
 // a caller can never name a store outside root.
 func (f *FilteredCredentials) manifest(sessionID string) (*filteredManifest, string, error) {
-	if sessionID == "" || sessionID == "." || sessionID == ".." || strings.ContainsAny(sessionID, `/\`) {
+	if !validStoreID(sessionID) {
 		return nil, "", errFilteredStore
 	}
 	dir := filepath.Join(f.root, sessionID)

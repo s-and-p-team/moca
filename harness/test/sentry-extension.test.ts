@@ -323,11 +323,39 @@ describe('scopes (aiac-intent #248)', () => {
     );
     const scopes = new ScopeBoard();
     const handler = register(
-      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes, scoped: true }),
     );
     expect(await handler!({ toolName: 'bash', input: { command: 'pytest -q' } }, ctx)).toEqual({});
     expect(scopes.take('pytest -q')).toEqual({ scope: { hide: ['**/.env*'] } });
     expect(scopes.take('pytest -q')).toBeUndefined(); // Taken once.
+  });
+
+  it('builds no view off a scoped tier: the scope stays off the board, and a grant still rides', async () => {
+    const lend = [
+      {
+        credential: 'company-api',
+        host: 'api.example.internal:443',
+        path_prefix: '/api/issues',
+        methods: ['POST'],
+      },
+    ];
+    const service = await fakeService(
+      json(200, { decision: 'allow', reason: 'ok', scope: { hide: ['**/.env*'] }, lend }),
+    );
+    const scopes = new ScopeBoard();
+    const handler = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+    );
+    expect(await handler!({ toolName: 'bash', input: { command: 'curl -X POST x' } }, ctx)).toEqual(
+      {},
+    );
+    const taken = scopes.take('curl -X POST x');
+    expect(taken?.scope).toBeUndefined();
+    expect(taken?.grant).toBeDefined();
+    expect(
+      await handler!({ toolName: 'write', input: { path: 'a.txt', content: 'x' } }, ctx),
+    ).toEqual({});
+    expect(scopes.file()).toBeUndefined();
   });
 
   it('adds nothing for an allow with no scope, or for a tool that is not bash', async () => {
@@ -336,7 +364,7 @@ describe('scopes (aiac-intent #248)', () => {
     );
     const scopes = new ScopeBoard();
     const handler = register(
-      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes, scoped: true }),
     );
     await handler!({ toolName: 'read', input: { path: 'a' } }, ctx);
     expect(scopes.take('a')).toBeUndefined();
@@ -414,7 +442,7 @@ describe('read-only and writable scopes (aiac-intent #249)', () => {
     const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', scope: full }));
     const scopes = new ScopeBoard();
     const handler = register(
-      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes, scoped: true }),
     );
     await handler!({ toolName: 'read', input: { path: 'a' } }, ctx);
     expect(scopes.file()).toBeUndefined();
@@ -482,7 +510,7 @@ describe('lend: the grant of an allowed call (aiac-intent #281)', () => {
     const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', lend }));
     const scopes = new ScopeBoard();
     const handler = register(
-      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes, scoped: true }),
     );
     const command = 'curl -s https://api.example.internal/customers/acme/export';
     expect(await handler!({ toolName: 'bash', input: { command } }, ctx)).toEqual({});
@@ -494,7 +522,7 @@ describe('lend: the grant of an allowed call (aiac-intent #281)', () => {
     const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', lend }));
     const scopes = new ScopeBoard();
     const handler = register(
-      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes, scoped: true }),
     );
     await handler!({ toolName: 'write', input: { path: 'a', content: 'x' } }, ctx);
     expect(scopes.file()).toBeUndefined();
@@ -551,13 +579,25 @@ describe('drop: per task (aiac-intent #283)', () => {
     const service = await fakeService(sequence(bodies));
     const scopes = new ScopeBoard();
     const hook = register(
-      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes, drops }),
+      sentryExtension({
+        cwd: '/workspace',
+        settings: settings(service.url),
+        scopes,
+        drops,
+        scoped: true,
+      }),
     )!;
-    const execs: Array<{ command: string; drop: string[] | undefined }> = [];
+    const execs: Array<{ command: string; drop: string[] | undefined; scope?: unknown }> = [];
     const transport: SandboxTransport = {
       exec: async (command, opts) => {
-        execs.push({ command, drop: opts?.drop });
-        return { stdout: Buffer.from(''), exitCode: 0, truncated: false };
+        execs.push({ command, drop: opts?.drop, ...(opts?.scope ? { scope: opts.scope } : {}) });
+        // A file the edit can change (`cat` answers with the text it replaces), and a folder for ls.
+        const stdout = command.startsWith('cat ')
+          ? 'old\n'
+          : command.includes('test -d')
+            ? 'DIR\n'
+            : '';
+        return { stdout: Buffer.from(stdout), exitCode: 0, truncated: false };
       },
       close: async () => {},
       fastTier: 'per-call-exec',
@@ -582,7 +622,7 @@ describe('drop: per task (aiac-intent #283)', () => {
         .catch(() => {});
       return execs.length;
     };
-    return { run, execs, drops };
+    return { run, execs, drops, seen: service.seen };
   }
 
   const allow = (task_id: number, drop?: string[]) => ({
@@ -590,6 +630,64 @@ describe('drop: per task (aiac-intent #283)', () => {
     reason: 'ok',
     task_id,
     ...(drop ? { drop } : {}),
+  });
+
+  // Act two of the filtering demo (aiac-intent #285): a relative path of a file tool means the session's workspace
+  // with Sentry on, as with it off. Sentry is asked about the path and the sandbox's cwd (it decides
+  // `/workspace/<path>`), and the tool's Execs use that same workspace path, never the harness's own folder.
+  it('resolves a relative path of every file tool against the workspace, the path Sentry decided', async () => {
+    const grant = { hide: ['customers/acme/**'], write: ['customers/globex/*report*'] };
+    const calls: Array<[string, Record<string, unknown>]> = [
+      ['write', { path: 'customers/globex/compatibility_report.md', content: 'r\n' }],
+      [
+        'edit',
+        {
+          path: 'customers/globex/compatibility_report.md',
+          edits: [{ oldText: 'old', newText: 'new' }],
+        },
+      ],
+      ['read', { path: 'customers/globex/compatibility_report.md' }],
+      ['ls', { path: 'customers/' }],
+      ['find', { pattern: '*.md', path: 'customers' }],
+      ['grep', { pattern: 'x', path: 'customers' }],
+    ];
+    const s = await session(calls.map(() => ({ decision: 'allow', reason: 'ok', scope: grant })));
+    const byTool: Record<string, typeof s.execs> = {};
+    for (const [tool, input] of calls) {
+      const before = s.execs.length;
+      await s.run(tool, input);
+      byTool[tool] = s.execs.slice(before);
+    }
+    const decide = s.seen
+      .filter((e) => e.url === '/v1/decide')
+      .map((e) => e.body as Record<string, unknown>);
+    expect(decide.map((b) => [b.tool, b.input, b.cwd])).toEqual(
+      calls.map(([t, i]) => [t, i, '/workspace']),
+    );
+    for (const [tool, execs] of Object.entries(byTool)) {
+      expect(execs.length, tool).toBeGreaterThan(0);
+      for (const e of execs) {
+        expect(e.command, tool).not.toContain(process.cwd());
+        expect(e.command, tool).toContain("'/workspace/customers");
+      }
+    }
+    const report = "'/workspace/customers/globex/compatibility_report.md'";
+    // The write: its folder made with no view, then the file, named writable in the call's view.
+    expect(byTool.write).toEqual([
+      { command: "mkdir -p '/workspace/customers/globex'", drop: undefined },
+      {
+        command: `base64 -d > ${report}`,
+        drop: undefined,
+        scope: { ...grant, write: [...grant.write, 'customers/globex/compatibility_report.md'] },
+      },
+    ]);
+    expect(byTool.edit.at(-1)).toEqual({
+      command: `base64 -d > ${report}`,
+      drop: undefined,
+      scope: { ...grant, write: [...grant.write, 'customers/globex/compatibility_report.md'] },
+    });
+    expect(byTool.read.map((e) => e.command)).toContain(`cat ${report}`);
+    expect(byTool.ls.map((e) => e.command)).toContain("ls -1A '/workspace/customers'");
   });
 
   it("puts the drop on the first Exec of a new task, and on none of that task's later Execs", async () => {
