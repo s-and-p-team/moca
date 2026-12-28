@@ -104,6 +104,9 @@ const (
 	// worker_stopping: <detail> on the wire, a fixed prefix the relay can map to a
 	// retryable status (template auto-install spec §7.3).
 	RefuseDraining RefusalReason = "draining"
+	// RefuseEgressGrant is an Exec whose grant (aiac-intent #281) could not be set on its VM's egress
+	// registration: no egress on the VM, or a failed Rebind. The command never runs.
+	RefuseEgressGrant RefusalReason = "egress-grant"
 )
 
 // RefusalError carries a reason to microvm-worker, which counts it and returns an

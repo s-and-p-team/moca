@@ -74,6 +74,10 @@ type liveReg struct {
 	sid   string
 	grant []byte
 	fd    int // client-owned dup of the VM listener
+	// lent is the VM's current grant (the last Rebind moca-egress accepted), replayed after
+	// the Register when the connection is redialled, so a moca-egress restart in the middle of
+	// a granted call does not drop the call's grant. nil: none.
+	lent []Grant
 }
 
 // clientConn is one control connection. Its reader goroutine owns every read: it hands
@@ -152,6 +156,55 @@ func (c *Client) Unregister(ctx context.Context, vmID string) error {
 	})
 	c.forgetLocked(vmID)
 	return err
+}
+
+// Rebind sets vmID's current grant on moca-egress; an empty grant clears it (aiac-intent #281).
+// vmID must be live on this client (registered and not unregistered). On success the grant is
+// recorded, so a redial replays it after the VM's Register. On an error the recorded grant is
+// left as it was, and moca-egress's view is unknown only for an abandoned call: the caller then
+// treats the VM as unfit (vmpool fails the Exec, or destroys the VM, which unregisters it).
+func (c *Client) Rebind(ctx context.Context, vmID string, grant []Grant) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	lent := cloneGrant(grant)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.live[vmID] == nil {
+		return &RefusalError{Code: CodeUnknownVM, Message: "vm " + vmID + " is not registered by this client"}
+	}
+	if err := c.do(ctx, func(cc *clientConn) error { return cc.call(ctx, rebindReq(vmID, lent), -1) }); err != nil {
+		return err
+	}
+	// do may have redialled, and a refused replay evicts its entry: record only on a live one.
+	if r := c.live[vmID]; r != nil {
+		r.lent = lent
+	}
+	return nil
+}
+
+func cloneGrant(grant []Grant) []Grant {
+	if len(grant) == 0 {
+		return nil
+	}
+	out := make([]Grant, len(grant))
+	for i, g := range grant {
+		out[i] = g
+		out[i].Methods = append([]string(nil), g.Methods...)
+	}
+	return out
+}
+
+func rebindReq(vmID string, grant []Grant) *egressv1.ControlRequest {
+	pg := make([]*egressv1.Grant, 0, len(grant))
+	for _, g := range grant {
+		pg = append(pg, &egressv1.Grant{
+			Credential: g.Credential, Host: g.Host, PathPrefix: g.PathPrefix,
+			Methods: append([]string(nil), g.Methods...),
+		})
+	}
+	return &egressv1.ControlRequest{Msg: &egressv1.ControlRequest_Rebind{
+		Rebind: &egressv1.Rebind{VmId: vmID, Grant: pg}}}
 }
 
 func (c *Client) forgetLocked(vmID string) {
@@ -266,6 +319,18 @@ func (c *Client) connect(ctx context.Context) (*clientConn, error) {
 			_ = unix.Close(r.fd)
 			delete(c.live, vm)
 			continue
+		}
+		if err == nil && len(r.lent) > 0 {
+			// The VM's current grant, after its Register: the new moca-egress has none.
+			err = cc.call(ctx, rebindReq(vm, r.lent), -1)
+			if errors.As(err, &re) {
+				// The VM stays registered with no grant: its call's requests go out without the
+				// credential, which fails closed.
+				log.Printf("ERROR egress control: replay of vm %s's grant refused (code %s: %s); "+
+					"the VM has no grant until its next Rebind", vm, re.Code, re.Message)
+				r.lent = nil
+				err = nil
+			}
 		}
 		if err != nil {
 			_ = cc.c.Close()

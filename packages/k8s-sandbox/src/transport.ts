@@ -43,6 +43,18 @@ export interface ExecScopeOpts {
   write?: string[];
 }
 
+/**
+ * One brokered credential the authority that decided the call lends it (Sentry, aiac-intent #281): the credential's
+ * name, the `host[:port]` it is for, the path prefix it covers and the HTTP methods it may carry. It names the
+ * credential, never holds its value: the host's egress puts the value into the call's matching requests.
+ */
+export interface ExecGrantOpts {
+  credential: string;
+  host: string;
+  pathPrefix: string;
+  methods: string[];
+}
+
 export type ExecInPod = (
   command: string,
   opts?: {
@@ -57,6 +69,12 @@ export type ExecInPod = (
      * honours it.
      */
     scope?: ExecScopeOpts;
+    /**
+     * The command's grant, from the same authority (aiac-intent #281): the brokered credentials the call may use.
+     * Absent or empty: nothing is lent, as before. Only the relay transport carries it, and only the microVM tier
+     * with egress honours it.
+     */
+    grant?: ExecGrantOpts[];
   },
 ) => Promise<ExecResult>;
 

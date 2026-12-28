@@ -44,6 +44,8 @@ const (
 	envCAKeyFile       = "MOCA_EGRESS_CA_KEY_FILE"
 	envUpstreamCA      = "MOCA_EGRESS_UPSTREAM_CA"
 	envCredDir         = "CREDENTIALS_DIRECTORY"
+	envCredMode        = "MOCA_EGRESS_CREDENTIALS"
+	envFilteredRoot    = "SH_FILTERED_ROOT"
 )
 
 // ConfigFromEnv builds the proxy and control configuration from environment
@@ -160,6 +162,16 @@ func ConfigFromEnv(get func(string) string) (Config, ControlConfig, error) {
 // boot failure: a half-configured host never runs silently without credentials.
 func credentialsFromEnv(get func(string) string, cfg *Config) error {
 	raw := strings.TrimSpace(get(envCredURL))
+	switch mode := strings.TrimSpace(get(envCredMode)); mode {
+	case "":
+	case "filtered":
+		return filteredFromEnv(get, cfg)
+	default:
+		return fmt.Errorf("%s=%q: want unset or \"filtered\"", envCredMode, mode)
+	}
+	if strings.TrimSpace(get(envFilteredRoot)) != "" {
+		return fmt.Errorf("%s is set but %s=filtered is not", envFilteredRoot, envCredMode)
+	}
 	if raw == "" {
 		for _, n := range []string{envCredTokenFile, envCredCA, envCredTimeout, envNoneTTL, envCACertFile, envCAKeyFile, envUpstreamCA} {
 			if strings.TrimSpace(get(n)) != "" {
@@ -221,27 +233,9 @@ func credentialsFromEnv(get func(string) string, cfg *Config) error {
 			return fmt.Errorf("%s: no certificate in the file", envCredCA)
 		}
 	}
-	if p := strings.TrimSpace(get(envUpstreamCA)); p != "" {
-		pem, err := readFile(envUpstreamCA, p)
-		if err != nil {
-			return err
-		}
-		pool, serr := x509.SystemCertPool()
-		if serr != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
-		if !pool.AppendCertsFromPEM(pem) {
-			return fmt.Errorf("%s: no certificate in the file", envUpstreamCA)
-		}
-		cfg.UpstreamRoots = pool
+	if err := interceptorFromEnv(get, cfg, readFile); err != nil {
+		return err
 	}
-
-	ca, err := NewLeafCA(cfg.InterceptCACertPEM, cfg.InterceptCAKeyPEM, time.Now)
-	if err != nil {
-		// The variable names, never key material: err says only what is wrong.
-		return fmt.Errorf("%s / %s: %w", envCACertFile, envCAKeyFile, err)
-	}
-	cfg.interceptor = newInterceptor(ca, cfg.UpstreamRoots)
 
 	timeout := 3 * time.Second
 	if v := strings.TrimSpace(get(envCredTimeout)); v != "" {
@@ -263,6 +257,90 @@ func credentialsFromEnv(get func(string) string, cfg *Config) error {
 		return fmt.Errorf("%s: %w", envCredURL, err)
 	}
 	cfg.Credentials = cp
+	return nil
+}
+
+// interceptorFromEnv loads the upstream roots (MOCA_EGRESS_UPSTREAM_CA, appended to the system
+// roots) and builds the interceptor from the already loaded interception CA. readFile reads a
+// named variable's file, refusing an empty one.
+func interceptorFromEnv(get func(string) string, cfg *Config, readFile func(name, p string) ([]byte, error)) error {
+	if p := strings.TrimSpace(get(envUpstreamCA)); p != "" {
+		pem, err := readFile(envUpstreamCA, p)
+		if err != nil {
+			return err
+		}
+		pool, serr := x509.SystemCertPool()
+		if serr != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			return fmt.Errorf("%s: no certificate in the file", envUpstreamCA)
+		}
+		cfg.UpstreamRoots = pool
+	}
+	ca, err := NewLeafCA(cfg.InterceptCACertPEM, cfg.InterceptCAKeyPEM, time.Now)
+	if err != nil {
+		// The variable names, never key material: err says only what is wrong.
+		return fmt.Errorf("%s / %s: %w", envCACertFile, envCAKeyFile, err)
+	}
+	cfg.interceptor = newInterceptor(ca, cfg.UpstreamRoots)
+	return nil
+}
+
+// filteredFromEnv wires the `filtered` policy (MOCA_EGRESS_CREDENTIALS=filtered, aiac-intent #281):
+// credentials from the host store at SH_FILTERED_ROOT (default /srv/filtered), lent per call by the
+// VM's grant. It intercepts as the control-plane policy does, so it needs the interception CA
+// (MOCA_EGRESS_CA_CERT_FILE / _KEY_FILE, or egress-ca.crt / egress-ca.key under
+// CREDENTIALS_DIRECTORY), and MOCA_EGRESS_UPSTREAM_CA may add a private upstream's CA. It is one
+// policy: the control-plane variables are refused beside it.
+func filteredFromEnv(get func(string) string, cfg *Config) error {
+	for _, n := range []string{envCredURL, envCredTokenFile, envCredCA, envCredTimeout, envNoneTTL} {
+		if strings.TrimSpace(get(n)) != "" {
+			return fmt.Errorf("%s is set but %s=filtered takes no control-plane setting", n, envCredMode)
+		}
+	}
+	dir := strings.TrimSpace(get(envCredDir))
+	path := func(name, def string) string {
+		if v := strings.TrimSpace(get(name)); v != "" {
+			return v
+		}
+		if dir != "" {
+			return filepath.Join(dir, def)
+		}
+		return ""
+	}
+	readFile := func(name, p string) ([]byte, error) {
+		if p == "" {
+			return nil, fmt.Errorf("%s is required when %s=filtered", name, envCredMode)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("%s: cannot read the file", name)
+		}
+		if len(bytes.TrimSpace(b)) == 0 {
+			return nil, fmt.Errorf("%s: the file is empty", name)
+		}
+		return b, nil
+	}
+	var err error
+	if cfg.InterceptCACertPEM, err = readFile(envCACertFile, path(envCACertFile, "egress-ca.crt")); err != nil {
+		return err
+	}
+	if cfg.InterceptCAKeyPEM, err = readFile(envCAKeyFile, path(envCAKeyFile, "egress-ca.key")); err != nil {
+		return err
+	}
+	if err := interceptorFromEnv(get, cfg, readFile); err != nil {
+		return err
+	}
+	root := strings.TrimSpace(get(envFilteredRoot))
+	if root == "" {
+		root = DefaultFilteredRoot
+	}
+	fc, err := NewFilteredCredentials(root)
+	if err != nil {
+		return fmt.Errorf("%s: %w", envFilteredRoot, err)
+	}
+	cfg.Credentials = fc
 	return nil
 }
 

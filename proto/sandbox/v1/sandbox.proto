@@ -119,6 +119,23 @@ message Exec {
   // code the authority could not read still cannot reach what the session may never read. Absent (or empty) means
   // today's whole workspace. The microVM tier honours it for a per-exec command; the container tier ignores it.
   ExecScope   scope          = 14;
+
+  // The call's grant (Sentry on Moca, aiac-intent #281), ADDITIVE. The brokered credentials the authority that
+  // decided the call lends it, each for one host, path prefix and set of methods. The worker hands it to the VM's
+  // egress registration (egress.v1 Rebind) before the command runs and clears it when the Exec ends, so egress puts
+  // the real credential into this call's matching requests only; the guest never holds it. Absent (or empty)
+  // means nothing is lent. The microVM tier honours it for a per-exec command; a lease and the container tier
+  // ignore it, and the relay clears it on the sandbox path, where no authority set it.
+  repeated Grant grant       = 15;
+}
+
+// One brokered credential lent to one call (aiac-intent #281). host is host[:port] (port 443 when absent);
+// path_prefix is matched on a '/' boundary; methods are the HTTP methods it may carry (none: no request).
+message Grant {
+  string          credential  = 1;
+  string          host        = 2;
+  string          path_prefix = 3;
+  repeated string methods     = 4;
 }
 
 // What an Exec asks the worker to do. COMMAND (0) is the default, so an Exec from a client

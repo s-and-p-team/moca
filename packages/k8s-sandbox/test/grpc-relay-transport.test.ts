@@ -8,6 +8,7 @@ import {
   SandboxCapacityRefusedError,
 } from '../src/transport.js';
 import {
+  Exec,
   Stream,
   type AbortRequest,
   type ExecEvent,
@@ -396,5 +397,26 @@ describe('GrpcRelayTransport scope (aiac-intent #248)', () => {
     await t.exec('ls', { scope: { hide: [], write: ['README.md'] } });
     expect(execs[0]?.scope).toEqual({ hide: ['**/.env*'], read: ['**'], write: ['parser.py'] });
     expect(execs[1]?.scope).toEqual({ hide: [], read: [], write: ['README.md'] });
+  });
+
+  it("puts the call's grant on the Exec (aiac-intent #281), and none when nothing is lent", async () => {
+    const { client, execs } = captureExecs();
+    const t = GrpcRelayTransport('sbx-1', client);
+    const grant = [
+      {
+        credential: 'company-api',
+        host: 'api.example.internal:443',
+        pathPrefix: '/customers/acme/',
+        methods: ['GET'],
+      },
+    ];
+    await t.exec('curl', { grant });
+    await t.exec('curl', { grant: [] });
+    await t.exec('curl');
+    expect(execs[0]?.grant).toEqual(grant);
+    expect(execs[1]?.grant).toEqual([]);
+    expect(execs[2]?.grant).toEqual([]);
+    // It survives the wire: what the relay decodes is what the harness lent.
+    expect(Exec.decode(Exec.encode(execs[0]!).finish()).grant).toEqual(grant);
   });
 });

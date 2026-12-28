@@ -38,12 +38,24 @@ type recorder struct {
 	mu                sync.Mutex
 	regs              chan regCall
 	unregs            chan string
+	rebinds           chan rebindCall
 	listeners         map[string]net.Listener
 	closeOnUnregister bool
 }
 
 func newRecorder() *recorder {
-	return &recorder{regs: make(chan regCall, 16), unregs: make(chan string, 16), listeners: map[string]net.Listener{}}
+	return &recorder{regs: make(chan regCall, 16), unregs: make(chan string, 16), rebinds: make(chan rebindCall, 16),
+		listeners: map[string]net.Listener{}}
+}
+
+type rebindCall struct {
+	vmID  string
+	grant []Grant
+}
+
+func (r *recorder) Rebind(vmID string, grant []Grant) error {
+	r.rebinds <- rebindCall{vmID, grant}
+	return nil
 }
 
 func (r *recorder) Register(vmID, sid string, grant []byte, ln net.Listener) error {

@@ -320,3 +320,64 @@ func TestConfigNoneTTL(t *testing.T) {
 		t.Errorf("noneTTL = %v", got)
 	}
 }
+
+// filteredEnv is credEnv for MOCA_EGRESS_CREDENTIALS=filtered: no control-plane variable, the CA files kept.
+func filteredEnv(t *testing.T, extra map[string]string) func(string) string {
+	m := map[string]string{
+		"MOCA_EGRESS_CREDENTIALS":            "filtered",
+		"MOCA_EGRESS_CREDENTIALS_URL":        "",
+		"MOCA_EGRESS_CREDENTIALS_TOKEN_FILE": "",
+	}
+	for k, v := range extra {
+		m[k] = v
+	}
+	return credEnv(t, m)
+}
+
+func TestConfigFilteredCredentials(t *testing.T) {
+	cfg, _, err := ConfigFromEnv(filteredEnv(t, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc, ok := cfg.Credentials.(*FilteredCredentials)
+	if !ok || fc.Root() != DefaultFilteredRoot || cfg.interceptor == nil {
+		t.Fatalf("credentials = %T (%v), interceptor %v", cfg.Credentials, fc, cfg.interceptor)
+	}
+	cfg, _, err = ConfigFromEnv(filteredEnv(t, map[string]string{"SH_FILTERED_ROOT": "/tmp/filtered-test"}))
+	if err != nil || cfg.Credentials.(*FilteredCredentials).Root() != "/tmp/filtered-test" {
+		t.Fatalf("SH_FILTERED_ROOT: %v", err)
+	}
+	// A private upstream's CA (D1): accepted beside the filtered policy, and a file that is no CA refused.
+	upCA := newTestCA(t, true)
+	p := filepath.Join(t.TempDir(), "up.crt")
+	if err := os.WriteFile(p, upCA.certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err = ConfigFromEnv(filteredEnv(t, map[string]string{"MOCA_EGRESS_UPSTREAM_CA": p}))
+	if err != nil || cfg.UpstreamRoots == nil {
+		t.Fatalf("upstream CA: %v, roots %v", err, cfg.UpstreamRoots)
+	}
+}
+
+func TestConfigFilteredFailures(t *testing.T) {
+	cases := map[string]struct {
+		extra map[string]string
+		names string
+	}{
+		"an unknown policy":         {map[string]string{"MOCA_EGRESS_CREDENTIALS": "vault"}, "MOCA_EGRESS_CREDENTIALS"},
+		"a control-plane URL too":   {map[string]string{"MOCA_EGRESS_CREDENTIALS_URL": "https://cp.example"}, "MOCA_EGRESS_CREDENTIALS_URL"},
+		"no interception CA":        {map[string]string{"MOCA_EGRESS_CA_CERT_FILE": ""}, "MOCA_EGRESS_CA_CERT_FILE"},
+		"a relative root":           {map[string]string{"SH_FILTERED_ROOT": "srv/filtered"}, "SH_FILTERED_ROOT"},
+		"an unreadable upstream CA": {map[string]string{"MOCA_EGRESS_UPSTREAM_CA": "/nonexistent"}, "MOCA_EGRESS_UPSTREAM_CA"},
+	}
+	for name, tc := range cases {
+		if _, _, err := ConfigFromEnv(filteredEnv(t, tc.extra)); err == nil || !strings.Contains(err.Error(), tc.names) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	// SH_FILTERED_ROOT without the filtered policy is a half-configured host.
+	if _, _, err := ConfigFromEnv(credEnv(t, map[string]string{"SH_FILTERED_ROOT": "/srv/filtered"})); err == nil ||
+		!strings.Contains(err.Error(), "SH_FILTERED_ROOT") {
+		t.Errorf("root without the policy: %v", err)
+	}
+}

@@ -151,6 +151,34 @@ describe('the relay sets Exec mode fields from the token (lease-mode §8.2)', ()
   });
 });
 
+describe("an Exec's grant (aiac-intent #281)", () => {
+  const grant = [
+    {
+      credential: 'company-api',
+      host: 'api.example.internal:443',
+      pathPrefix: '/customers/acme/',
+      methods: ['GET'],
+    },
+  ];
+
+  it('passes on the harness path unchanged', async () => {
+    const r = await relay({ MOCA_RELAY_EXEC_TOKEN: HARNESS });
+    const w = await worker(r.attach, 'sbx_default');
+    const res = await exec(r.exec, { token: HARNESS, reqId: 900, wsk: 'run-1', fields: { grant } })
+      .done;
+    expect(res.code).toBe(status.OK);
+    expect(w.execs.map((e) => e.grant)).toEqual([grant]);
+  });
+
+  it('is cleared on the sandbox path, where no authority set it', async () => {
+    const r = await relay();
+    const w = await worker(r.attach, 'sbx_default');
+    const res = await exec(r.exec, { token: token(), reqId: 1, fields: { grant } }).done;
+    expect(res.code).toBe(status.OK);
+    expect(w.execs.map((e) => e.grant)).toEqual([[]]);
+  });
+});
+
 describe('lease events reach the caller (lease-mode §4)', () => {
   it('lease event reaches the sandbox caller with its own req_id', async () => {
     const r = await relay();

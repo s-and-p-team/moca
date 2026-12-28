@@ -89,8 +89,20 @@ export function readSentrySettings(env: NodeJS.ProcessEnv = process.env): Sentry
  */
 export type Scope = { hide: string[]; read?: string[]; write?: string[] };
 
+/**
+ * One brokered credential Sentry lends an allowed call (`lend`, aiac-intent #281): the credential, the `host[:port]`
+ * it is for, the path prefix and the methods. The harness passes it on the call's Exec as its grant; the host's
+ * egress puts the credential's value into the call's matching requests, so the sandbox only ever holds the stand-in.
+ */
+export type Grant = { credential: string; host: string; pathPrefix: string; methods: string[] };
+
+/** What Sentry gave an allowed bash call, for its Exec: its scope and its grant. */
+export type CallScope = { scope?: Scope; grant?: Grant[] };
+
 type Decision =
-  { block: true; reason: string } | { ask: { askId: string; reason: string } } | { scope?: Scope };
+  | { block: true; reason: string }
+  | { ask: { askId: string; reason: string } }
+  | { scope?: Scope; grant?: Grant[] };
 
 /** What the agent reads in the blocked call's result when Sentry asked the user. */
 export const ASKED_NOTE =
@@ -101,11 +113,14 @@ export const ASKED_NOTE =
  * operations to send with the call's Exec (#248). A queue per command: the same command allowed twice in a
  * turn gets its own scope each time. Each scope is taken once.
  *
+ * Each entry carries the call's grant too (aiac-intent #281), so a call's Exec gets the credentials Sentry lent that
+ * call, and no other run of the command does.
+ *
  * It also keeps the latest scope Sentry gave a write or an edit, for the sandbox's file operations (#249): their
  * Execs run in the same view, so a granted write reaches the workspace and nothing else does.
  */
 export class ScopeBoard {
-  private readonly byCommand = new Map<string, Scope[]>();
+  private readonly byCommand = new Map<string, CallScope[]>();
   private fileScope: Scope | undefined;
 
   setFile(scope: Scope): void {
@@ -115,14 +130,15 @@ export class ScopeBoard {
   /** The latest scope of an allowed write or edit, for its file operations. Bound, as `take`. */
   file = (): Scope | undefined => this.fileScope;
 
-  set(command: string, scope: Scope): void {
+  /** Queue what Sentry gave an allowed run of `command`: its scope, its grant (aiac-intent #281), or both. */
+  set(command: string, call: CallScope): void {
     const queue = this.byCommand.get(command) ?? [];
-    queue.push(scope);
+    queue.push(call);
     this.byCommand.set(command, queue);
   }
 
-  /** The scope of the next run of `command`, if Sentry gave one. Bound, so it can be passed as a function. */
-  take = (command: string): Scope | undefined => {
+  /** The scope and grant of the next run of `command`, if Sentry gave any. Bound, so it can be passed as a function. */
+  take = (command: string): CallScope | undefined => {
     const queue = this.byCommand.get(command);
     const scope = queue?.shift();
     if (queue && queue.length === 0) this.byCommand.delete(command);
@@ -151,6 +167,34 @@ function readScope(value: unknown): Scope | undefined | null {
     ...(isPatterns(read) && read.length > 0 ? { read } : {}),
     ...(isPatterns(write) && write.length > 0 ? { write } : {}),
   };
+}
+
+/** A non-empty string. */
+function isName(value: unknown): value is string {
+  return typeof value === 'string' && value !== '';
+}
+
+/**
+ * A body's `lend` (contract C4): undefined when absent, null when it is there but malformed (the call is then
+ * refused). Each grant names a credential and a host, a path prefix starting with `/`, and at least one method.
+ */
+function readLend(value: unknown): Grant[] | undefined | null {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return null;
+  const out: Grant[] = [];
+  for (const item of value) {
+    const { credential, host, path_prefix, methods } = (item ?? {}) as Record<string, unknown>;
+    if (
+      !isName(credential) ||
+      !isName(host) ||
+      !isName(path_prefix) ||
+      !path_prefix.startsWith('/')
+    )
+      return null;
+    if (!Array.isArray(methods) || methods.length === 0 || !methods.every(isName)) return null;
+    out.push({ credential, host, pathPrefix: path_prefix, methods: [...methods] });
+  }
+  return out;
 }
 
 /** Whether a scope asks anything of the sandbox. */
@@ -199,6 +243,7 @@ export async function askSentry(
       decision?: unknown;
       reason?: unknown;
       scope?: unknown;
+      lend?: unknown;
       ask_id?: unknown;
     };
     if (body.decision === 'allow') {
@@ -207,7 +252,15 @@ export async function askSentry(
         console.error(`[sentry] ${call.tool}: a malformed scope; refused`);
         return { block: true, reason: UNDECIDED };
       }
-      return scope && hasScope(scope) ? { scope } : {};
+      const grant = readLend(body.lend);
+      if (grant === null) {
+        console.error(`[sentry] ${call.tool}: a malformed lend; refused`);
+        return { block: true, reason: UNDECIDED };
+      }
+      return {
+        ...(scope && hasScope(scope) ? { scope } : {}),
+        ...(grant && grant.length > 0 ? { grant } : {}),
+      };
     }
     if (
       call.asks &&
@@ -358,8 +411,17 @@ export function sentryExtension(opts: {
       }
       if ('block' in decision) return decision;
       const command = (event.input as { command?: unknown }).command;
-      if (decision.scope && event.toolName === 'bash' && typeof command === 'string') {
-        opts.scopes?.set(command, decision.scope);
+      if (
+        (decision.scope || decision.grant) &&
+        event.toolName === 'bash' &&
+        typeof command === 'string'
+      ) {
+        // The scope and the grant ride the call's Exec together (aiac-intent #281). A grant on any other tool is
+        // dropped: only a bash call reaches the network.
+        opts.scopes?.set(command, {
+          ...(decision.scope ? { scope: decision.scope } : {}),
+          ...(decision.grant ? { grant: decision.grant } : {}),
+        });
       }
       if (decision.scope && (event.toolName === 'write' || event.toolName === 'edit')) {
         opts.scopes?.setFile(decision.scope);

@@ -29,10 +29,11 @@ type fakeLauncher struct {
 	runFn         func(*fakeVM, Command, Sink) (Result, error)
 	resumeFn      func(*fakeVM, context.Context) error
 	destroyErr    error
-	keyOverride   string                       // hand back a VM bound to this key instead of the requested one
-	serialize     bool                         // SerializesExecsPerRun's return value; false unless a test sets it
-	standbyFn     func(*fakeVM) (int64, error) // fakeVM.StandbyBytes' answer; nil = "unreadable"
-	console       string                       // every fakeVM's ConsoleTail (console_test.go); "" = a silent guest
+	keyOverride   string                                        // hand back a VM bound to this key instead of the requested one
+	serialize     bool                                          // SerializesExecsPerRun's return value; false unless a test sets it
+	standbyFn     func(*fakeVM) (int64, error)                  // fakeVM.StandbyBytes' answer; nil = "unreadable"
+	console       string                                        // every fakeVM's ConsoleTail (console_test.go); "" = a silent guest
+	rebindFn      func(*fakeVM, context.Context, []Grant) error // fakeVM.RebindEgress; nil = a VM without egress
 }
 
 func newFakeLauncher() *fakeLauncher {
@@ -243,6 +244,30 @@ func (v *fakeVM) Run(ctx context.Context, c Command, out Sink) (Result, error) {
 	// VM ran what without installing a hook.
 	out.Stdout([]byte(c.Command))
 	return Result{ExitCode: 0}, nil
+}
+
+// RebindEgress implements egressRebinder through the launcher's rebindFn; with none installed the VM
+// has no egress, as a Firecracker VM restored without MOCA_EGRESS_CONTROL_SOCK.
+func (v *fakeVM) RebindEgress(ctx context.Context, grant []Grant) error {
+	v.lc.mu.Lock()
+	fn := v.lc.rebindFn
+	v.lc.mu.unlockQuiet()
+	if fn == nil {
+		return errNoEgress
+	}
+	v.mu.Lock()
+	destroyed := v.destroyed
+	v.mu.Unlock()
+	if destroyed {
+		return fmt.Errorf("fakeVM %s: RebindEgress after Destroy", v.id)
+	}
+	return fn(v, ctx, grant)
+}
+
+func (l *fakeLauncher) setRebindFn(f func(*fakeVM, context.Context, []Grant) error) {
+	l.mu.Lock()
+	l.rebindFn = f
+	l.mu.Unlock()
 }
 
 func (v *fakeVM) Destroy() error {

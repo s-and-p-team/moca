@@ -28,7 +28,18 @@ const (
 	CodeBadRequest   = "bad_request"
 	CodeDuplicateVM  = "duplicate_vm"
 	CodeHandlerError = "handler_error"
+	// CodeUnknownVM refuses a Rebind of a VM this connection has not registered.
+	CodeUnknownVM = "unknown_vm"
 )
+
+// Grant is one brokered credential lent to a VM's current call (aiac-intent #281): the
+// credential's name, the host[:port] it is for (443 when no port), the path prefix it covers
+// on a '/' boundary, and the HTTP methods it may carry. It names a credential, never holds
+// its value: vmpool never sees one (MI1 §8.3).
+type Grant struct {
+	Credential, Host, PathPrefix string
+	Methods                      []string
+}
 
 // Handler is the moca-egress side of the channel.
 type Handler interface {
@@ -37,6 +48,10 @@ type Handler interface {
 	Register(vmID, sessionID string, grant []byte, ln net.Listener) error
 	// Unregister drops vmID's binding. An unknown vmID is not an error.
 	Unregister(vmID string) error
+	// Rebind replaces the current grant of vmID's binding; an empty grant clears it. The
+	// server calls it only for a VM the calling connection registered. The handler owns
+	// nothing of grant after it returns (it copies what it keeps).
+	Rebind(vmID string, grant []Grant) error
 }
 
 // RefusalError is a ControlReply{ok:false}. A Handler may return one to choose the code;

@@ -3,14 +3,31 @@ package vmpool
 import (
 	"context"
 	"os"
+
+	"github.com/rossoctl/moca/remote-worker/internal/egress/control"
 )
 
 // EgressBinder hands a VM's guest-egress listening socket to moca-egress (MI1 §8.3).
 // sessionID is RestoreRequest.Key; grant is nil in P4.1. Register must dup ln (the
-// caller keeps ownership of its descriptor).
+// caller keeps ownership of its descriptor). Rebind sets or clears the registered VM's
+// current grant (aiac-intent #281): the brokered credentials egress may put into its
+// requests, for one Exec.
 type EgressBinder interface {
 	Register(ctx context.Context, vmID, sessionID string, grant []byte, ln *os.File) error
 	Unregister(ctx context.Context, vmID string) error
+	Rebind(ctx context.Context, vmID string, grant []control.Grant) error
+}
+
+// Grant is one brokered credential an Exec's authority lends it (Exec.Grant, aiac-intent #281):
+// egress's control type, since the pool only passes it on.
+type Grant = control.Grant
+
+// egressRebinder is a VM whose egress registration can carry a grant: a Firecracker VM restored
+// with egress on. The pool sets an Exec's grant through it before the command runs and clears it
+// when the Exec ends (ExecPhased). A VM without it cannot honour a grant, and such an Exec is
+// refused.
+type egressRebinder interface {
+	RebindEgress(ctx context.Context, grant []Grant) error
 }
 
 // OutputCapBytes bounds stdout and stderr independently, and is PINNED to
@@ -106,9 +123,9 @@ type Sink interface {
 // that ignored the stream would mark a whole stdout truncated for a cut stderr —
 // exactly the bug runner.go's Sink documentation warns about.
 type Result struct {
-	ExitCode      int32
+	ExitCode int32
 	// ScopeUs is the guest's End.ScopeUs: a scoped command's steps, in microseconds (aiac-intent #277).
-	ScopeUs map[string]int64
+	ScopeUs       map[string]int64
 	DroppedStdout int64
 	DroppedStderr int64
 	// TeardownFailed is the guest's End.TeardownFailed, passed through unchanged.

@@ -56,6 +56,8 @@ func (p *proxyLike) Unregister(vmID string) error {
 	return nil
 }
 
+func (p *proxyLike) Rebind(string, []Grant) error { return nil }
+
 func (p *proxyLike) isBound(vmID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

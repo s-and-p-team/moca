@@ -74,6 +74,8 @@ func main() {
 	go func() { serveErr <- srv.Serve() }()
 	if cp, ok := cfg.Credentials.(*egress.CPCredentials); ok {
 		log.Printf("moca-egress: credentials: on (control plane %s)", cp.Host())
+	} else if fc, ok := cfg.Credentials.(*egress.FilteredCredentials); ok {
+		log.Printf("moca-egress: credentials: filtered (host store %s, lent per call by the VM's grant)", fc.Root())
 	} else {
 		log.Printf("moca-egress: credentials: off")
 	}

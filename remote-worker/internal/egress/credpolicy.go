@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"context"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/rossoctl/moca/remote-worker/internal/egress/control"
 )
 
 // Header is one header injected into an intercepted request.
@@ -17,6 +20,19 @@ type Credential struct {
 	Port                      int
 	Headers                   []Header
 	ExpiresAt                 time.Time // zero: the static resolver
+	// Methods, when non-empty, are the only request methods the element is injected into
+	// (the filtered policy's grant, aiac-intent #281); a request with another method is
+	// forwarded as uncovered. Empty: every method, as for the control plane's credentials.
+	Methods []string
+}
+
+// Grant is one brokered credential lent to a VM's current call (aiac-intent #281).
+type Grant = control.Grant
+
+// grantBound is a CredentialPolicy that answers from the caller's current grant. NewProxy hands
+// it the proxy's view of each VM's grant, so every Lookup reads the grant as it is now.
+type grantBound interface {
+	bindGrants(current func(vmID string) []Grant)
 }
 
 // CredentialPolicy looks up the credentials an owner holds for a host. A host
@@ -84,6 +100,18 @@ func prefixMatches(prefix, path string) bool {
 	// appends ".git" to the repository name: a destination of
 	// github.com/OWNER/REPO covers /OWNER/REPO.git/info/refs (#1340).
 	return path == prefix+".git" || strings.HasPrefix(path, prefix+".git/")
+}
+
+// forMethod keeps the elements that may be injected into a request with method: those with no
+// Methods, and those whose Methods name it.
+func forMethod(set []Credential, method string) []Credential {
+	var out []Credential
+	for _, c := range set {
+		if len(c.Methods) == 0 || slices.ContainsFunc(c.Methods, func(m string) bool { return strings.EqualFold(m, method) }) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // pathScoped reports whether any element has a PathPrefix other than "/".

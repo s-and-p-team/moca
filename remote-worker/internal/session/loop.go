@@ -1034,6 +1034,7 @@ func (s *Session) runOne(ctx context.Context, connDone <-chan struct{}, send fun
 		Hide:            e.GetScope().GetHide(),
 		Read:            e.GetScope().GetRead(),
 		Write:           e.GetScope().GetWrite(),
+		Grant:           specGrant(e.GetGrant()),
 	}, sink)
 
 	var frame *pb.WorkerFrame
@@ -1117,4 +1118,17 @@ func frameRef(f *pb.WorkerFrame) string {
 	default:
 		return "req_id 0"
 	}
+}
+
+// specGrant is Exec.grant in the runner's type; nil for none.
+func specGrant(g []*pb.Grant) []wexec.Grant {
+	if len(g) == 0 {
+		return nil
+	}
+	out := make([]wexec.Grant, len(g))
+	for i, x := range g {
+		out[i] = wexec.Grant{Credential: x.GetCredential(), Host: x.GetHost(), PathPrefix: x.GetPathPrefix(),
+			Methods: append([]string(nil), x.GetMethods()...)}
+	}
+	return out
 }

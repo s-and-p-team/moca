@@ -323,7 +323,7 @@ describe('scopes (aiac-intent #248)', () => {
       sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
     );
     expect(await handler!({ toolName: 'bash', input: { command: 'pytest -q' } }, ctx)).toEqual({});
-    expect(scopes.take('pytest -q')).toEqual({ hide: ['**/.env*'] });
+    expect(scopes.take('pytest -q')).toEqual({ scope: { hide: ['**/.env*'] } });
     expect(scopes.take('pytest -q')).toBeUndefined(); // Taken once.
   });
 
@@ -364,11 +364,11 @@ describe('scopes (aiac-intent #248)', () => {
 
   it('gives each run of the same command its own scope, in order', () => {
     const scopes = new ScopeBoard();
-    scopes.set('ls', { hide: ['a'] });
-    scopes.set('ls', { hide: ['b'] });
+    scopes.set('ls', { scope: { hide: ['a'] } });
+    scopes.set('ls', { scope: { hide: ['b'] } });
     expect([scopes.take('ls'), scopes.take('ls'), scopes.take('ls')]).toEqual([
-      { hide: ['a'] },
-      { hide: ['b'] },
+      { scope: { hide: ['a'] } },
+      { scope: { hide: ['b'] } },
       undefined,
     ]);
   });
@@ -418,6 +418,84 @@ describe('read-only and writable scopes (aiac-intent #249)', () => {
     await handler!({ toolName: 'write', input: { path: 'parser.py', content: 'x' } }, ctx);
     expect(scopes.file()).toEqual(full);
     expect(scopes.take('parser.py')).toBeUndefined(); // Not a bash command.
+  });
+});
+
+describe('lend: the grant of an allowed call (aiac-intent #281)', () => {
+  const lend = [
+    {
+      credential: 'company-api',
+      host: 'api.example.internal:443',
+      path_prefix: '/customers/acme/',
+      methods: ['GET'],
+    },
+  ];
+  const grant = [
+    {
+      credential: 'company-api',
+      host: 'api.example.internal:443',
+      pathPrefix: '/customers/acme/',
+      methods: ['GET'],
+    },
+  ];
+  const call = { sessionId: 's', tool: 'bash', input: {}, cwd: '/w' };
+
+  it('reads lend into the decision, beside the scope', async () => {
+    const service = await fakeService(
+      json(200, { decision: 'allow', reason: 'ok', scope: { hide: ['**/.env*'] }, lend }),
+    );
+    expect(await askSentry(settings(service.url), call)).toEqual({
+      scope: { hide: ['**/.env*'] },
+      grant,
+    });
+    const alone = await fakeService(json(200, { decision: 'allow', reason: 'ok', lend }));
+    expect(await askSentry(settings(alone.url), call)).toEqual({ grant });
+    const empty = await fakeService(json(200, { decision: 'allow', reason: 'ok', lend: [] }));
+    expect(await askSentry(settings(empty.url), call)).toEqual({});
+  });
+
+  it('refuses an allow whose lend is malformed (fails closed)', async () => {
+    const ok = lend[0]!;
+    for (const bad of [
+      {},
+      'company-api',
+      [null],
+      [{ ...ok, credential: '' }],
+      [{ ...ok, host: 1 }],
+      [{ ...ok, path_prefix: 'customers/acme/' }],
+      [{ ...ok, methods: [] }],
+      [{ ...ok, methods: 'GET' }],
+      [{ ...ok, methods: [''] }],
+    ]) {
+      const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', lend: bad }));
+      expect(await askSentry(settings(service.url), call)).toEqual({
+        block: true,
+        reason: UNDECIDED,
+      });
+    }
+  });
+
+  it("puts an allowed bash call's grant on the board with its scope, taken once", async () => {
+    const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', lend }));
+    const scopes = new ScopeBoard();
+    const handler = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+    );
+    const command = 'curl -s https://api.example.internal/customers/acme/export';
+    expect(await handler!({ toolName: 'bash', input: { command } }, ctx)).toEqual({});
+    expect(scopes.take(command)).toEqual({ grant });
+    expect(scopes.take(command)).toBeUndefined(); // The next run of the command gets no grant.
+  });
+
+  it('drops a grant on a tool that is not bash', async () => {
+    const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', lend }));
+    const scopes = new ScopeBoard();
+    const handler = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes }),
+    );
+    await handler!({ toolName: 'write', input: { path: 'a', content: 'x' } }, ctx);
+    expect(scopes.file()).toBeUndefined();
+    expect(scopes.take('a')).toBeUndefined();
   });
 });
 

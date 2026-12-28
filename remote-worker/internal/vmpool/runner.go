@@ -71,6 +71,7 @@ func (r Runner) Run(ctx context.Context, s wexec.Spec, sink wexec.Sink) (int32, 
 			Tail: int(s.Process.Tail), Signal: s.Process.Signal,
 		},
 		Hide: s.Hide, Read: s.Read, Write: s.Write,
+		Grant: specGrant(s.Grant),
 	}
 	if err == nil {
 		// ExecPhased, not Exec: Exec delegates to it with a throwaway Phases, so this costs
@@ -375,3 +376,16 @@ type sinkAdapter struct{ sink wexec.Sink }
 func (a *sinkAdapter) Stdout(b []byte) { _ = a.sink.Chunk(pb.Stream_STREAM_STDOUT, b) }
 
 func (a *sinkAdapter) Stderr(b []byte) { _ = a.sink.Chunk(pb.Stream_STREAM_STDERR, b) }
+
+// specGrant is the Spec's grant in the pool's (egress control's) type; nil for none.
+func specGrant(g []wexec.Grant) []Grant {
+	if len(g) == 0 {
+		return nil
+	}
+	out := make([]Grant, len(g))
+	for i, x := range g {
+		out[i] = Grant{Credential: x.Credential, Host: x.Host, PathPrefix: x.PathPrefix,
+			Methods: append([]string(nil), x.Methods...)}
+	}
+	return out
+}

@@ -327,7 +327,7 @@ describe('bash ops scope (aiac-intent #248)', () => {
     const asked: string[] = [];
     const ops = createPodBashOps(fn, cfg, (command) => {
       asked.push(command);
-      return command === 'pytest -q' ? { hide: ['**/.env*'] } : undefined;
+      return command === 'pytest -q' ? { scope: { hide: ['**/.env*'] } } : undefined;
     });
     await ops.exec('pytest -q', '/head', { onData: vi.fn() });
     await ops.exec('ls', '/head', { onData: vi.fn() });
@@ -343,6 +343,37 @@ describe('bash ops scope (aiac-intent #248)', () => {
     };
     await createPodBashOps(fn, cfg).exec('ls', '/head', { onData: vi.fn() });
     expect(seen).toEqual([false]);
+  });
+});
+
+describe('bash ops grant (aiac-intent #281)', () => {
+  it('sends the grant the authority gave the command beside its scope, and none when it gave none', async () => {
+    const seen: Array<{ scope: unknown; grant: unknown }> = [];
+    const fn: ExecInPod = async (_command, opts) => {
+      seen.push({ scope: opts?.scope, grant: opts?.grant });
+      return { stdout: Buffer.from(''), exitCode: 0, truncated: false };
+    };
+    const grant = [
+      {
+        credential: 'company-api',
+        host: 'api.example.internal:443',
+        pathPrefix: '/customers/acme/',
+        methods: ['GET'],
+      },
+    ];
+    const ops = createPodBashOps(fn, cfg, (command) =>
+      command === 'curl a'
+        ? { grant }
+        : command === 'curl b'
+          ? { scope: { hide: ['x'] }, grant: [] }
+          : undefined,
+    );
+    await ops.exec('curl a', '/head', { onData: vi.fn() });
+    await ops.exec('curl b', '/head', { onData: vi.fn() });
+    expect(seen).toEqual([
+      { scope: undefined, grant },
+      { scope: { hide: ['x'] }, grant: undefined },
+    ]);
   });
 });
 

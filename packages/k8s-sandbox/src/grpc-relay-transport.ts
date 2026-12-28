@@ -101,6 +101,17 @@ export function GrpcRelayTransport(
                 },
               }
             : {}),
+          // The call's grant (aiac-intent #281), when its authority lent something; absent otherwise.
+          ...(execOpts.grant && execOpts.grant.length > 0
+            ? {
+                grant: execOpts.grant.map((g) => ({
+                  credential: g.credential,
+                  host: g.host,
+                  pathPrefix: g.pathPrefix,
+                  methods: [...g.methods],
+                })),
+              }
+            : {}),
         }),
       });
 
