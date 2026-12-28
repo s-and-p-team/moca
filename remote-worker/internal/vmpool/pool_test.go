@@ -48,6 +48,7 @@ func testPoolWith(t *testing.T, lc Launcher) (Pool, *fakeClock) {
 		VMM:               lc.Kind(),
 		SnapshotDir:       t.TempDir(),
 		WorkspaceRoot:     t.TempDir(),
+		FilteredRoot:      t.TempDir(),
 		MaxRuns:           16,
 		MaxCommittedBytes: 32 << 30,
 	}

@@ -141,6 +141,9 @@ const (
 	KindProcessList  = "process_list"
 	KindProcessLogs  = "process_logs"
 	KindProcessStop  = "process_stop"
+	// KindFilter is the workspace's policy filter (aiac-intent #280): Stdin carries the filter spec. Only the
+	// microVM tier serves it; BashRunner refuses it.
+	KindFilter = "filter"
 )
 
 // ProcessArgs mirrors pb.ProcessArgs: Name and Cwd for process_start, ID or Name for logs
@@ -159,7 +162,7 @@ type ProcessArgs struct {
 // ok is false for a known kind. Both tiers answer it lease_unsupported, before any work.
 func UnknownKind(kind string) (detail string, ok bool) {
 	switch kind {
-	case KindCommand, KindProcessStart, KindProcessList, KindProcessLogs, KindProcessStop:
+	case KindCommand, KindProcessStart, KindProcessList, KindProcessLogs, KindProcessStop, KindFilter:
 		return "", false
 	}
 	var n int32
@@ -177,6 +180,9 @@ const noLeaseModeDetail = "this worker has no lease mode"
 func refuseKind(s Spec) error {
 	if detail, unknown := UnknownKind(s.Kind); unknown {
 		return fmt.Errorf("lease_unsupported: %s", detail)
+	}
+	if s.Kind == KindFilter {
+		return fmt.Errorf("lease_unsupported: this worker cannot filter a workspace (the microVM tier does)")
 	}
 	if s.Kind != KindCommand {
 		return fmt.Errorf("lease_unsupported: %s", noLeaseModeDetail)

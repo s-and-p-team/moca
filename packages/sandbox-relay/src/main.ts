@@ -412,7 +412,8 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
         return;
       }
       // The harness never uses leases: whatever it sent, its Execs run per-exec, unversioned, and
-      // as plain commands (no tracked processes, plan 5).
+      // as plain commands (no tracked processes, plan 5), or as the workspace's policy filter, the
+      // harness's own kind (aiac-intent #280: a sandbox token's filter is an unknown kind).
       const harnessExec = {
         ...e,
         mode: SandboxMode.SANDBOX_MODE_UNSPECIFIED,
@@ -420,7 +421,10 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
         idleTimeoutS: 0,
         keepalive: false,
         cacheDropAfterS: 0,
-        kind: ExecKind.EXEC_KIND_COMMAND,
+        kind:
+          e.kind === ExecKind.EXEC_KIND_FILTER
+            ? ExecKind.EXEC_KIND_FILTER
+            : ExecKind.EXEC_KIND_COMMAND,
         process: undefined,
       };
       const r = await pumpExec(call, relay, req.sandboxId, harnessExec, { workload: req.workload });

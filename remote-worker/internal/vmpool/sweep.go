@@ -84,7 +84,7 @@ func (p *pool) sweepOnce(now time.Time) reclaimBatch {
 			// that drops the map entry — so the key and its directory become
 			// unreachable together and the queued removal cannot touch whatever a
 			// re-created run puts at the original path (detachWorkspace).
-			tomb, err := detachWorkspace(rp.dir)
+			tombs, err := p.detachRunDirs(key, rp.dir)
 			if err != nil {
 				// Keep the run rather than dropping an entry whose directory is still
 				// live: the next tick retries, and a run that outlives its own
@@ -92,9 +92,7 @@ func (p *pool) sweepOnce(now time.Time) reclaimBatch {
 				log.Printf("vmpool: sweep detach %s: %v", rp.dir, err)
 				continue
 			}
-			if tomb != "" {
-				b.dirs = append(b.dirs, tomb)
-			}
+			b.dirs = append(b.dirs, tombs...)
 			p.dropRunLocked(key, rp)
 			// The key's lease state is retired with its workspace, in the same critical
 			// section: the mode and epoch stay, root_wrote is set for the new tree, and an

@@ -468,6 +468,13 @@ func checkRequestKind(req Request) error {
 			return fmt.Errorf("lease_unsupported: %s needs a lease request", req.Kind)
 		}
 		return nil
+	case RequestKindFilter:
+		// The workspace's policy filter (filter.go) runs as root on a per-exec VM only: a lease VM's
+		// workspace has already served the exec user.
+		if req.Lease {
+			return fmt.Errorf("lease_unsupported: %s is a per-exec request", req.Kind)
+		}
+		return nil
 	}
 	return fmt.Errorf("lease_unsupported: unknown kind %s", clip(req.Kind))
 }

@@ -114,6 +114,7 @@ func runOverConn(ctx context.Context, rw io.ReadWriteCloser, c Command, out Sink
 		}
 	}()
 
+	var filtered []byte // a filter's KindResult frames, joined
 	for {
 		kind, payload, err := ga.ReadFrame(rw)
 		if err != nil {
@@ -133,6 +134,15 @@ func runOverConn(ctx context.Context, rw io.ReadWriteCloser, c Command, out Sink
 			out.Stdout(payload)
 		case ga.KindStderr:
 			out.Stderr(payload)
+		case ga.KindResult:
+			// A filter's result (aiac-intent #280), bounded here: the guest is not trusted to keep it small.
+			if c.Kind != ExecKindFilter {
+				return Result{}, refusal(RefuseShortResponse, "a result frame on a %s request", c.Kind)
+			}
+			if len(filtered)+len(payload) > maxFilterResultBytes {
+				return Result{}, refusal(RefuseShortResponse, "a filter result past %d bytes", maxFilterResultBytes)
+			}
+			filtered = append(filtered, payload...)
 		case ga.KindEnd:
 			var e ga.End
 			if err := ga.DecodeJSON(payload, &e); err != nil {
@@ -160,6 +170,7 @@ func runOverConn(ctx context.Context, rw io.ReadWriteCloser, c Command, out Sink
 				Aborted:        e.Aborted,
 				GuestPeakKB:    e.GuestPeakKB,
 				OOMKills:       e.OOMKills,
+				Filtered:       filtered,
 			}, nil
 		case ga.KindError:
 			return Result{}, &guestError{msg: string(payload)}
@@ -211,7 +222,9 @@ func guestRequest(c Command, capBytes int64, now time.Time) ga.Request {
 		// figures (#1117); an older one ignores the key and sends KindError, read above.
 		ErrorEnd: true,
 	}
-	if c.Kind != ExecKindCommand {
+	if c.Kind == ExecKindFilter {
+		req.Kind = string(c.Kind) // the spec travels as stdin; a filter has no process arguments
+	} else if c.Kind != ExecKindCommand {
 		a := c.Process
 		req.Kind = string(c.Kind)
 		req.Process = &ga.ProcessArgs{Name: a.Name, ID: a.ID, Cwd: a.Cwd, Tail: a.Tail, Signal: a.Signal}

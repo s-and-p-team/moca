@@ -97,6 +97,8 @@ func specKind(k pb.ExecKind) string {
 		return wexec.KindProcessLogs
 	case pb.ExecKind_EXEC_KIND_PROCESS_STOP:
 		return wexec.KindProcessStop
+	case pb.ExecKind_EXEC_KIND_FILTER:
+		return wexec.KindFilter
 	}
 	return fmt.Sprintf("unknown(%d)", int32(k))
 }

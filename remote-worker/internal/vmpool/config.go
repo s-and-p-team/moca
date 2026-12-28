@@ -10,6 +10,7 @@ package vmpool
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"time"
 
 	ga "github.com/rossoctl/moca/remote-worker/internal/guestagent"
@@ -112,6 +113,9 @@ type Config struct {
 	VMM           VMMKind // the seam E10 prices
 	SnapshotDir   string  // golden snapshots; vmtouch -dl'd at start
 	WorkspaceRoot string  // per-run workspaces
+	// FilteredRoot holds each run's filtered originals (aiac-intent #280, filtered.go): root-only, outside
+	// WorkspaceRoot, removed with the run's workspace. "" is DefaultFilteredRoot.
+	FilteredRoot string
 
 	StandbyDepth int // D
 	// DeferReapWorkers > 0 moves the reap tail (cmd.Wait, jail unlink, cgroup release) off
@@ -266,6 +270,12 @@ func (c *Config) Normalize() error {
 	if c.WorkspaceRoot == "" {
 		return fmt.Errorf("vmpool: WorkspaceRoot is required (per-run workspaces have no default location)")
 	}
+	if c.FilteredRoot == "" {
+		c.FilteredRoot = DefaultFilteredRoot
+	}
+	if err := checkFilteredRoot(c.FilteredRoot, c.WorkspaceRoot); err != nil {
+		return err
+	}
 	if c.MaxRuns <= 0 {
 		return fmt.Errorf("vmpool: MaxRuns must be > 0 (spec §6: the backstop behind the lease cap)")
 	}
@@ -399,4 +409,23 @@ func (c Config) ReclaimScanIntervalForTest() time.Duration {
 		return c.StandbyIdle / 4
 	}
 	return DefaultStandbyIdle / 4
+}
+
+// checkFilteredRoot refuses a FilteredRoot a VM could reach: the originals must live outside the workspaces'
+// folder, which the VMs mount (aiac-intent #280), and the workspaces' sweep must never take the store for a
+// workspace of its own.
+func checkFilteredRoot(filtered, workspaces string) error {
+	if !filepath.IsAbs(filtered) {
+		return fmt.Errorf("vmpool: FilteredRoot %q must be an absolute path", filtered)
+	}
+	f, w := filepath.Clean(filtered), filepath.Clean(workspaces)
+	inside := func(a, b string) bool { // a is b or below it
+		r, err := filepath.Rel(b, a)
+		return err == nil && (r == "." || filepath.IsLocal(r))
+	}
+	if inside(f, w) || inside(w, f) {
+		return fmt.Errorf("vmpool: FilteredRoot %q and WorkspaceRoot %q must not contain each other: the filtered "+
+			"originals stay outside the workspaces the VMs mount", filtered, workspaces)
+	}
+	return nil
 }

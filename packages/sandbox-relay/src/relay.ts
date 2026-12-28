@@ -657,9 +657,12 @@ export function createRelay(deps: RelayDeps): Relay {
     // P5-R37: checked against the worker this Exec is written to, so a worker that attached after
     // the sandbox caller's own check cannot be handed a kind it would run as a command. An unset
     // kind goes out as 0, a command, so it is one here too.
+    // The filter (aiac-intent #280) is no process kind: a worker that does not know it refuses it as
+    // an unknown kind, and never runs it as a command (it carries none).
     const kind = exec.kind ?? ExecKind.EXEC_KIND_COMMAND;
     if (
       kind !== ExecKind.EXEC_KIND_COMMAND &&
+      kind !== ExecKind.EXEC_KIND_FILTER &&
       !parked.capabilities.includes(LEASE_PROCESSES_CAPABILITY)
     ) {
       throw statusError(status.FAILED_PRECONDITION, WORKER_WITHOUT_PROCESSES);

@@ -104,6 +104,10 @@ const (
 	// worker_stopping: <detail> on the wire, a fixed prefix the relay can map to a
 	// retryable status (template auto-install spec §7.3).
 	RefuseDraining RefusalReason = "draining"
+	// RefuseFilter is a filter Exec (aiac-intent #280) the pool could not complete: a spec it cannot read, a
+	// mode other than per-exec, a guest result it does not trust, or a host store it could not write. The
+	// harness fails the turn on it: no tool call runs on a workspace that is not filtered.
+	RefuseFilter RefusalReason = "filter"
 )
 
 // RefusalError carries a reason to microvm-worker, which counts it and returns an

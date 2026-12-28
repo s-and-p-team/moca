@@ -49,6 +49,7 @@ import {
   sendAnswer,
   sentryExtension,
 } from './sentry-extension.js';
+import { filterWorkspace } from './sentry-filter.js';
 import {
   GateDecisionError,
   planSentryGate,
@@ -349,7 +350,7 @@ export async function acquireTurnSandbox(
   env: NodeJS.ProcessEnv,
   headCwd: string,
   sessionId: string | undefined,
-  deps: SelectDeps = {},
+  deps: SelectDeps & { sentryFetch?: typeof fetch } = {},
   tier?: string,
   template?: { id: string; seed?: string; seedSource?: 'build' | 'declared'; build?: string },
 ): Promise<AcquiredTurnSandbox> {
@@ -424,6 +425,34 @@ export async function acquireTurnSandbox(
       throw err;
     } finally {
       clearInterval(renew);
+    }
+  }
+  // Sentry's filter (aiac-intent #280): right after the seed, before the turn's first tool call, what the company
+  // policy keeps from every task leaves the workspace. Only with Sentry on; a filter that fails fails the turn, as
+  // a failed seed does, and returns the lease.
+  {
+    let renew: ReturnType<typeof setInterval> | undefined;
+    try {
+      const sentry = readSentrySettings(env);
+      if (sentry && sessionId) {
+        renew = setInterval(
+          () => void selected.heartbeat().catch(() => {}),
+          leaseTimings(env).heartbeatMs,
+        );
+        await filterWorkspace(
+          selected.transport,
+          selected.podCwd,
+          sessionId,
+          sentry,
+          deps.sentryFetch,
+        );
+      }
+    } catch (err) {
+      await selected.release().catch(() => {});
+      await closeTransport().catch(() => {});
+      throw err;
+    } finally {
+      if (renew) clearInterval(renew);
     }
   }
 

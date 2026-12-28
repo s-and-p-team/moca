@@ -255,6 +255,28 @@ describe('Exec kinds (plan 5, level 2)', () => {
     expect(w.execs.map(kindOf)).toEqual([{ kind: ExecKind.EXEC_KIND_COMMAND, process: undefined }]);
   });
 
+  // aiac-intent #280: the workspace's filter is the harness's own kind. It reaches a worker without the processes
+  // capability, and a sandbox token cannot send it, whatever its mode.
+  it('the harness path keeps the filter kind, and a sandbox token cannot send it', async () => {
+    const r = await relay({ MOCA_RELAY_EXEC_TOKEN: HARNESS });
+    const w = await worker(r.attach, 'sbx_default');
+    const FILTER = { kind: ExecKind.EXEC_KIND_FILTER, process: START.process };
+    const res = await exec(r.exec, {
+      token: HARNESS,
+      reqId: 901,
+      wsk: 'run-1',
+      command: '',
+      fields: FILTER,
+    }).done;
+    expect(res.code).toBe(status.OK);
+    expect(w.execs.map(kindOf)).toEqual([{ kind: ExecKind.EXEC_KIND_FILTER, process: undefined }]);
+
+    const refused = await exec(r.exec, { token: PROCESSES, reqId: 2, command: '', fields: FILTER })
+      .done;
+    expect(refused.code).toBe(status.INVALID_ARGUMENT);
+    expect(w.execs).toHaveLength(1);
+  });
+
   it.each([
     ['lease', token({ mode: 'lease', modeEpoch: 2 }), 'lease'],
     ['per-exec', token({ mode: 'per-exec' }), 'per-exec'],

@@ -57,6 +57,12 @@ export type ExecInPod = (
      * honours it.
      */
     scope?: ExecScopeOpts;
+    /**
+     * `filter`: the Exec is the workspace's policy filter (aiac-intent #280), its spec in `stdin` and `command`
+     * empty; the worker answers End once the filter's originals are in the host's store. Absent: a command. Only
+     * the relay transport carries it, and only the microVM tier serves it.
+     */
+    kind?: 'filter';
   },
 ) => Promise<ExecResult>;
 

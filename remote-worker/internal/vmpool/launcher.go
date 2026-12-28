@@ -106,9 +106,9 @@ type Sink interface {
 // that ignored the stream would mark a whole stdout truncated for a cut stderr —
 // exactly the bug runner.go's Sink documentation warns about.
 type Result struct {
-	ExitCode      int32
+	ExitCode int32
 	// ScopeUs is the guest's End.ScopeUs: a scoped command's steps, in microseconds (aiac-intent #277).
-	ScopeUs map[string]int64
+	ScopeUs       map[string]int64
 	DroppedStdout int64
 	DroppedStderr int64
 	// TeardownFailed is the guest's End.TeardownFailed, passed through unchanged.
@@ -133,6 +133,9 @@ type Result struct {
 	// a lease Exec before which a downgrade's stop ran (execLease). Runner sends it on
 	// that Exec's response, and nothing acknowledges or stores it (ruling P5-R19).
 	ProcessesStopped *LeaseEvent
+	// Filtered is a filter Exec's result as the guest sent it in KindResult frames (a JSON
+	// guestagent.FilterResult, not yet trusted), nil for every other kind (aiac-intent #280).
+	Filtered []byte
 }
 
 // TruncatedStdout is what maps to End.truncated (spec §4.1, and the proto's own note

@@ -178,6 +178,8 @@ func poolConfig(get func(string) string) (vmpool.Config, error) {
 	if cfg.WorkspaceRoot == "" {
 		return cfg, fmt.Errorf("SH_WORKSPACE_ROOT is required")
 	}
+	// The filtered originals' root (aiac-intent #280): outside SH_WORKSPACE_ROOT, root-only.
+	cfg.FilteredRoot = env(get, "SH_FILTERED_ROOT", vmpool.DefaultFilteredRoot)
 	if get("SH_MAX_COMMITTED_MB") == "" {
 		return cfg, fmt.Errorf("SH_MAX_COMMITTED_MB is required: without the memory gate, " +
 			"pressure goes straight to the OOM killer, whose size-ranked favourites include " +

@@ -36,6 +36,16 @@ export enum ExecKind {
   EXEC_KIND_PROCESS_LIST = 2,
   EXEC_KIND_PROCESS_LOGS = 3,
   EXEC_KIND_PROCESS_STOP = 4,
+  /**
+   * EXEC_KIND_FILTER - The policy filter of a session's workspace (Sentry on Moca, aiac-intent #280), ADDITIVE. The harness sends it
+   * once, right after the workspace is seeded and before the turn's first tool call; Exec.stdin carries the filter
+   * spec (Sentry's GET /v1/sessions/<id>/filter answer, JSON) and Exec.command is empty. The microVM tier runs it
+   * per-exec, as root in the guest: each file the spec names is replaced in the workspace by its stand-in, and the
+   * originals go to the host's root-only store for the run (SH_FILTERED_ROOT/<workspace_key>/), never to stdout.
+   * End is sent once the store is written; a filter that fails is an ExecError. The container tier refuses it, and
+   * the relay forwards it from the harness only (a sandbox token's filter is an unknown kind).
+   */
+  EXEC_KIND_FILTER = 5,
   UNRECOGNIZED = -1,
 }
 
@@ -56,6 +66,9 @@ export function execKindFromJSON(object: any): ExecKind {
     case 4:
     case "EXEC_KIND_PROCESS_STOP":
       return ExecKind.EXEC_KIND_PROCESS_STOP;
+    case 5:
+    case "EXEC_KIND_FILTER":
+      return ExecKind.EXEC_KIND_FILTER;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -75,6 +88,8 @@ export function execKindToJSON(object: ExecKind): string {
       return "EXEC_KIND_PROCESS_LOGS";
     case ExecKind.EXEC_KIND_PROCESS_STOP:
       return "EXEC_KIND_PROCESS_STOP";
+    case ExecKind.EXEC_KIND_FILTER:
+      return "EXEC_KIND_FILTER";
     case ExecKind.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
