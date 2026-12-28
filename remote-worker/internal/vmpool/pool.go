@@ -468,15 +468,12 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	var filterSpec ga.FilterSpec
 	if e.Kind == ExecKindFilter {
 		// The workspace's policy filter (aiac-intent #280, filtered.go): held under the run's filter lock until this
-		// Exec ends, the store written below once the guest has answered. A run filtered already is done.
-		spec, unlock, done, err := p.beginFilter(key, e)
+		// Exec ends, the store written (merged into the run's store, if any) below once the guest has answered.
+		spec, unlock, err := p.beginFilter(key, e)
 		if err != nil {
 			return Result{}, err
 		}
 		defer unlock()
-		if done {
-			return Result{}, nil
-		}
 		filterSpec = spec
 	} else if e.Kind != ExecKindCommand {
 		// Before the lease guard: a process kind on a snapshot without

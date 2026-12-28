@@ -68,14 +68,17 @@ type FilterResult struct {
 }
 
 // FilteredFile is one file the filter took out: its path relative to the workspace root, the outcome and kind of
-// the rule that took it, its original bytes, and for a brokered env file, which of the rule's NAMEs it holds and
-// the credential each names.
+// the rule that took it, its bytes as the filter found them, and for a brokered env file, which of the rule's
+// NAMEs it holds and the credential each names. StandIn says the file already held exactly its stand-in (an earlier
+// filter took it out): its bytes are then no original, and the host keeps the original it stored before
+// (aiac-intent #280, a re-filter after a workspace reset or a late seed).
 type FilteredFile struct {
 	Path        string            `json:"path"`
 	Outcome     string            `json:"outcome"`
 	Kind        string            `json:"kind"`
 	Bytes       []byte            `json:"bytes"`
 	Credentials map[string]string `json:"credentials,omitempty"`
+	StandIn     bool              `json:"stand_in,omitempty"`
 }
 
 // envNameRE is the NAME of an env line, as dotenv files and shells write it.
@@ -125,13 +128,20 @@ func (s FilterSpec) Rule(rel string) (FilterRule, bool) {
 	return FilterRule{}, false
 }
 
-// standInFor is a file's stand-in for its rule's kind, and for an env file the NAMEs it holds that the rule maps
-// to a credential.
-func standInFor(r FilterRule, orig []byte) ([]byte, map[string]string) {
+// StandInFor is a file's stand-in for its rule's kind, and for an env file the NAMEs it holds that the rule maps
+// to a credential. The host uses it too, to check a result's StandIn flags.
+func StandInFor(r FilterRule, orig []byte) ([]byte, map[string]string) {
 	if r.Kind == FilterKindEnv {
 		return envStandIn(orig, r.Credentials)
 	}
 	return fileStandIn(orig), nil
+}
+
+// HoldsStandIn reports whether b is exactly its own stand-in under r: a file an earlier filter took out, whose
+// bytes are no original.
+func HoldsStandIn(r FilterRule, b []byte) bool {
+	s, _ := StandInFor(r, b)
+	return bytes.Equal(s, b)
 }
 
 // envStandIn keeps each NAME= line (an `export ` prefix included), each comment and each blank line, and replaces
