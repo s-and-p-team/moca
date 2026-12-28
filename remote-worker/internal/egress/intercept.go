@@ -308,7 +308,9 @@ func (c *icConn) next() bool {
 			return c.refuse(Event{Status: http.StatusUnauthorized, Decision: DecisionCredentialRevoked, Credential: name}, base)
 		}
 	}
-	cred, matched := selectFor(set, path)
+	// A grant's methods (aiac-intent #281) narrow selection only: revocation above judged the whole set, so a
+	// request with a method the grant leaves out goes out uncovered, with the guest's own Authorization.
+	cred, matched := selectFor(forMethod(set, req.Method), path)
 	if matched {
 		c.injected[cred.PathPrefix] = cred.Name
 	}

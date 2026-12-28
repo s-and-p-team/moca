@@ -118,6 +118,10 @@ type vmBinding struct {
 	ln     net.Listener
 	closed bool
 	conns  map[*proxyConn]struct{}
+	// grant is the VM's current grant (aiac-intent #281): set and cleared by Rebind, read by a
+	// grant-bound credential policy on every Lookup, so no request sees a grant past the Rebind
+	// that cleared it. Guarded by Proxy.mu; replaced whole, never changed in place.
+	grant []Grant
 
 	// capRefusals is the number of connection-cap refusals in flight for this
 	// VM; capSuppressed and capLastEvent coalesce their audit events. All
@@ -173,11 +177,47 @@ func NewProxy(cfg Config) (*Proxy, error) {
 	cfg.Allow = append([]AllowEntry(nil), cfg.Allow...)
 	cfg.PermitCIDRs = append([]netip.Prefix(nil), cfg.PermitCIDRs...)
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Proxy{
+	p := &Proxy{
 		cfg: cfg, ident: socketIdentity{}, now: time.Now,
 		ctx: ctx, cancel: cancel,
 		vms: map[string]*vmBinding{}, sessions: map[string]*sessionCount{},
-	}, nil
+	}
+	if gb, ok := cfg.Credentials.(grantBound); ok {
+		gb.bindGrants(p.currentGrant)
+	}
+	return p, nil
+}
+
+// Rebind replaces vmID's current grant; an empty grant clears it (aiac-intent #281). An unknown
+// vmID is refused (unknown_vm): a grant for a VM egress does not serve has nothing to bind to.
+func (p *Proxy) Rebind(vmID string, grant []Grant) error {
+	kept := make([]Grant, 0, len(grant))
+	for _, g := range grant {
+		g.Methods = append([]string(nil), g.Methods...)
+		kept = append(kept, g)
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b, ok := p.vms[vmID]
+	if !ok || b.closed {
+		return &control.RefusalError{Code: control.CodeUnknownVM, Message: vmID}
+	}
+	b.grant = kept
+	return nil
+}
+
+// currentGrant is vmID's grant now: nil for none or for a VM egress does not serve. The slice is
+// shared and must not be changed.
+func (p *Proxy) currentGrant(vmID string) []Grant {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if b, ok := p.vms[vmID]; ok && !b.closed {
+		return b.grant
+	}
+	return nil
 }
 
 // Register binds vmID to sessionID and starts serving ln. On a nil return the

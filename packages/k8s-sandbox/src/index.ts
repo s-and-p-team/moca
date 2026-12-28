@@ -50,5 +50,5 @@ export {
   type SandboxExecServer,
 } from './gen/sandbox/v1/sandbox.js';
 export { SANDBOX_ENV_ALLOW, sandboxEnv } from './sandbox-env.js';
-export { type FileScope, type ScopeFor } from './operations.js';
-export { type ExecScopeOpts } from './transport.js';
+export { type CallOpts, type FileScope, type ScopeFor } from './operations.js';
+export { type ExecGrantOpts, type ExecScopeOpts } from './transport.js';

@@ -7,7 +7,7 @@ import type {
   WriteOperations,
 } from '@earendil-works/pi-coding-agent';
 import type { SandboxContext } from './transport.js';
-import type { ExecInPod, ExecScopeOpts } from './transport.js';
+import type { ExecGrantOpts, ExecInPod, ExecScopeOpts } from './transport.js';
 import { mapPath, shQuote } from './paths.js';
 import { DEFAULT_OUTPUT_CAP } from './transport.js';
 import { sandboxEnv } from './sandbox-env.js';
@@ -98,8 +98,14 @@ export function createPodEditOps(
   };
 }
 
-/** The scope of a bash command, from the authority that allowed it (#248); undefined: none. */
-export type ScopeFor = (command: string) => ExecScopeOpts | undefined;
+/** What the authority that allowed a bash command gave it: its scope (#248) and its grant (aiac-intent #281). */
+export interface CallOpts {
+  scope?: ExecScopeOpts;
+  grant?: ExecGrantOpts[];
+}
+
+/** The scope and grant of a bash command, from the authority that allowed it; undefined: none. */
+export type ScopeFor = (command: string) => CallOpts | undefined;
 
 /** The scope of the file operation now running: the latest an allowed write or edit got (#249). */
 export type FileScope = () => ExecScopeOpts | undefined;
@@ -131,8 +137,14 @@ export function createPodBashOps(
         ? `cd ${q(cwd)} && env ${pairs.join(' ')} bash -c ${shQuote(command)}`
         : `cd ${q(cwd)} && ${command}`; // M2's exact form — unchanged when no env
       // Looked up by the command as the model wrote it, the text the authority decided on.
-      const scope = scopeFor?.(command);
-      const r = await exec(wrapped, { onData, signal, timeout, ...(scope ? { scope } : {}) });
+      const call = scopeFor?.(command);
+      const r = await exec(wrapped, {
+        onData,
+        signal,
+        timeout,
+        ...(call?.scope ? { scope: call.scope } : {}),
+        ...(call?.grant && call.grant.length > 0 ? { grant: call.grant } : {}),
+      });
       // A cap trip means the command was SIGKILLed mid-flight with no exit status. Pi
       // treats a null code as non-failing (bash.ts:397), so returning the seam's null
       // here told the model a killed command had completed (#181). 137 = 128+9 is the

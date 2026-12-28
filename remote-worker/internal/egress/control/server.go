@@ -147,6 +147,9 @@ func (s *Server) handle(sc *serverConn, body []byte, fds []int) *egressv1.Contro
 	switch {
 	case req.GetRegister() != nil:
 		return s.register(sc, req.GetRegister(), fds)
+	case req.GetRebind() != nil:
+		closeFDs(fds)
+		return s.rebind(sc, req.GetRebind())
 	case req.GetUnregister() != nil:
 		closeFDs(fds)
 		vm := req.GetUnregister().GetVmId()
@@ -202,6 +205,35 @@ func (s *Server) register(sc *serverConn, r *egressv1.Register, fds []int) *egre
 	if err := s.h.Register(vm, r.GetSid(), r.GetGrant(), ln); err != nil {
 		_ = ln.Close()
 		s.release(vm)
+		return handlerRefusal(err)
+	}
+	return &egressv1.ControlReply{Ok: true}
+}
+
+// rebind sets or clears the grant of a VM this connection owns. A VM another connection owns,
+// or none, is refused: a stale connection must not change the grant of a VM a redialled one now
+// serves. Under hmu, so it is ordered with every Register and Unregister of the VM.
+func (s *Server) rebind(sc *serverConn, r *egressv1.Rebind) *egressv1.ControlReply {
+	vm := r.GetVmId()
+	if vm == "" {
+		return refusal(CodeBadRequest, "empty vm_id")
+	}
+	grant := make([]Grant, 0, len(r.GetGrant()))
+	for _, g := range r.GetGrant() {
+		grant = append(grant, Grant{
+			Credential: g.GetCredential(), Host: g.GetHost(), PathPrefix: g.GetPathPrefix(),
+			Methods: slices.Clone(g.GetMethods()),
+		})
+	}
+	s.hmu.Lock()
+	defer s.hmu.Unlock()
+	s.mu.Lock()
+	owned := s.bindings[vm] == sc
+	s.mu.Unlock()
+	if !owned {
+		return refusal(CodeUnknownVM, "vm not registered on this connection")
+	}
+	if err := s.h.Rebind(vm, grant); err != nil {
 		return handlerRefusal(err)
 	}
 	return &egressv1.ControlReply{Ok: true}

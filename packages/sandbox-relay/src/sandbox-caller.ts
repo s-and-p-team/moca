@@ -698,10 +698,13 @@ export function makeSandboxCaller(relay: Relay, opts: SandboxCallerOpts) {
         sandboxId,
         // keepalive, kind and process are the client's (spec §4, §7; the kind gated above); the
         // mode fields are only ever the token's. A kind that carries no command has any the
-        // caller sent cleared: the guest ignores it, and nothing need carry it on.
+        // caller sent cleared: the guest ignores it, and nothing need carry it on. The grant is
+        // cleared (aiac-intent #281): it lends a brokered credential, and only the harness, which
+        // carries the decision of the call's authority, may set it; a sandbox client is no authority.
         {
           ...e,
           reqId: wid,
+          grant: [],
           ...(kindCarriesNoCommand(kind) ? { command: '' } : {}),
           ...claimsToExecMode(claims),
         },

@@ -131,6 +131,17 @@ type Spec struct {
 	// change, and the paths it may change. Forwarded with Hide; the container tier ignores them.
 	Read  []string
 	Write []string
+	// Grant is Exec.grant (aiac-intent #281): the brokered credentials the call's authority lends it, each for
+	// one host, path prefix and set of methods. vmpool.Runner sets it on the VM's egress registration for a
+	// per-exec command; BashRunner (the container tier) ignores it.
+	Grant []Grant
+}
+
+// Grant mirrors pb.Grant: a credential's name, the host[:port] it is lent for, the path prefix it covers and
+// the HTTP methods it may carry.
+type Grant struct {
+	Credential, Host, PathPrefix string
+	Methods                      []string
 }
 
 // The Exec kinds as Spec.Kind spells them: the guest protocol's names

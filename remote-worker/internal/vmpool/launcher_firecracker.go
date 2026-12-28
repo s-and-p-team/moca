@@ -1290,6 +1290,21 @@ func (v *firecrackerVM) stashResumePhases(vmResume, vsockDial, mount time.Durati
 
 func (v *firecrackerVM) Key() string { return v.key }
 
+// errNoEgress refuses a grant on a VM restored without egress: there is no registration to bind
+// it to, so the call could not get its credential.
+var errNoEgress = errors.New("the VM has no egress registration to carry a grant (MOCA_EGRESS_CONTROL_SOCK unset)")
+
+// RebindEgress sets (or, with an empty grant, clears) this VM's current grant on its egress
+// registration, bounded by egressControlTimeout as Register is. It implements egressRebinder.
+func (v *firecrackerVM) RebindEgress(ctx context.Context, grant []Grant) error {
+	if v.egress == nil || v.egressLn == nil {
+		return errNoEgress
+	}
+	rctx, cancel := context.WithTimeout(ctx, egressControlTimeout)
+	defer cancel()
+	return v.egress.Rebind(rctx, v.id, grant)
+}
+
 // CgroupCPU implements cpuReporter (diag.go): the cumulative CPU of the pooled cgroup this VM
 // was placed in. Cumulative across the cgroup's tenants (#258 reuses it), which is why ExecPhased
 // takes a difference. Not measured when there is no pooled cgroup.

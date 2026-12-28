@@ -412,7 +412,8 @@ function addExecService(server: Server, relay: Relay, auth: ExecAuth): void {
         return;
       }
       // The harness never uses leases: whatever it sent, its Execs run per-exec, unversioned, and
-      // as plain commands (no tracked processes, plan 5).
+      // as plain commands (no tracked processes, plan 5). Its scope and grant (aiac-intent #248,
+      // #281) pass unchanged: they are the decision of the call's authority, which the harness carries.
       const harnessExec = {
         ...e,
         mode: SandboxMode.SANDBOX_MODE_UNSPECIFIED,

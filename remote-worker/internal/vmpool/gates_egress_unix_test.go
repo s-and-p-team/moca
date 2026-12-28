@@ -264,4 +264,12 @@ func (b *orderBinder) Unregister(ctx context.Context, vmID string) error {
 	return err
 }
 
+func (b *orderBinder) Rebind(ctx context.Context, vmID string, grant []control.Grant) error {
+	err := b.inner.Rebind(ctx, vmID, grant)
+	if err == nil {
+		b.note("rebind:" + vmID)
+	}
+	return err
+}
+
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

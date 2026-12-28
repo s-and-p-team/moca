@@ -26,6 +26,7 @@ type recordingBinder struct {
 	events        []string
 	registerErr   error
 	unregisterErr error
+	rebindErr     error
 	onRegister    func()
 	onUnregister  func()
 	registeredSID string
@@ -58,6 +59,17 @@ func (b *recordingBinder) Unregister(_ context.Context, vmID string) error {
 		b.onUnregister()
 	}
 	return b.unregisterErr
+}
+
+func (b *recordingBinder) Rebind(_ context.Context, vmID string, grant []control.Grant) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(grant) == 0 {
+		b.events = append(b.events, "clear:"+vmID)
+	} else {
+		b.events = append(b.events, "rebind:"+vmID+":"+grant[0].Credential)
+	}
+	return b.rebindErr
 }
 
 func (b *recordingBinder) log() []string {
@@ -438,5 +450,34 @@ func TestTailBufferKeepsTheLastBytes(t *testing.T) {
 	_, _ = tb.Write([]byte("ghij\n"))
 	if got := tb.String(); got != "ef | ghij" {
 		t.Fatalf("tail = %q, want the last 8 bytes on one line", got)
+	}
+}
+
+// A Firecracker VM's RebindEgress goes to its egress binder under its own id, with a deadline, and a VM
+// restored without egress refuses a grant (aiac-intent #281).
+func TestFirecrackerVMRebindEgressReachesTheBinder(t *testing.T) {
+	b := &recordingBinder{}
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(shortdir.New(t, "fcrb", len("/e.sock")), "e.sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	v := &firecrackerVM{id: "vm-7", egress: b, egressLn: ln}
+	if err := v.RebindEgress(context.Background(), []Grant{{Credential: "company-api", Host: "h:443", PathPrefix: "/", Methods: []string{"GET"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.RebindEgress(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := b.log(), []string{"rebind:vm-7:company-api", "clear:vm-7"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("binder saw %v, want %v", got, want)
+	}
+	b.rebindErr = errors.New("refused")
+	if err := v.RebindEgress(context.Background(), nil); err == nil {
+		t.Fatal("a binder's refusal was not returned")
+	}
+	bare := &firecrackerVM{id: "vm-8"}
+	if err := bare.RebindEgress(context.Background(), []Grant{{Credential: "x"}}); !errors.Is(err, errNoEgress) {
+		t.Fatalf("a VM without egress: err = %v, want errNoEgress", err)
 	}
 }

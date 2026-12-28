@@ -112,6 +112,21 @@ func Fingerprint(e *pb.Exec) [32]byte {
 			putStr(w)
 		}
 	}
+	if grant := e.GetGrant(); len(grant) > 0 {
+		// The call's grant (aiac-intent #281), after the scope and tagged, so an Exec without one encodes as before
+		// and a redelivery that lends something else is a different Exec.
+		putStr("grant")
+		putLen(uint64(len(grant)))
+		for _, g := range grant {
+			putStr(g.GetCredential())
+			putStr(g.GetHost())
+			putStr(g.GetPathPrefix())
+			putLen(uint64(len(g.GetMethods())))
+			for _, m := range g.GetMethods() {
+				putStr(m)
+			}
+		}
+	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out

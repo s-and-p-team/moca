@@ -12,15 +12,15 @@ package egress.v1;
 // Register's listening fd rides as SCM_RIGHTS ancillary data on the sendmsg
 // that carries the first byte of its frame.
 //
-// Rebind lands with MI1 S2. ControlRequest declares `reserved 3;` at message
-// level, because proto3 allows no `reserved` inside a oneof; S2 adds
-// `Rebind rebind = 3` to the oneof.
+// Rebind (aiac-intent #281, ADR-0050) sets or clears the current grant of a VM
+// the same connection registered: the brokered credentials egress may put into
+// that VM's requests until the next Rebind. An empty grant clears it.
 
 message ControlRequest {
-  reserved 3;
   oneof msg {
     Register   register   = 1;
     Unregister unregister = 2;
+    Rebind     rebind     = 3;
   }
 }
 
@@ -33,6 +33,23 @@ message Register {
 
 message Unregister {
   string vm_id = 1;
+}
+
+// Rebind replaces vm_id's current grant. The VM must be registered on this
+// connection; otherwise it is refused (unknown_vm).
+message Rebind {
+  string         vm_id = 1;
+  repeated Grant grant = 2;
+}
+
+// One brokered credential lent for the VM's current call: the credential's
+// name, the host[:port] it is for (443 when absent), the path prefix ('/'
+// boundary) and the HTTP methods it may carry.
+message Grant {
+  string          credential  = 1;
+  string          host        = 2;
+  string          path_prefix = 3;
+  repeated string methods     = 4;
 }
 
 message ControlReply {

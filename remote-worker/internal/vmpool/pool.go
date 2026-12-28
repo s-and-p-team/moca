@@ -52,6 +52,13 @@ type Exec struct {
 	// Read and Write are the scope's read-only and writable paths (aiac-intent #249), forwarded with Hide.
 	Read  []string
 	Write []string
+	// Grant is what the call's authority lends it (aiac-intent #281): brokered credentials, each for one
+	// host, path prefix and set of methods. It never reaches the guest. For a per-exec command the pool sets it
+	// on the VM's egress registration before the guest runs the command and clears it when the Exec ends
+	// (egressRebinder), so egress puts the real credential into this call's matching requests only. A VM that
+	// cannot carry it (no egress) refuses the Exec. A lease ignores it, as it does the scope: one VM serves
+	// many Execs, and its processes outlive each.
+	Grant []Grant
 }
 
 // ExecKind is an Exec's kind, in the guest protocol's spelling (guestagent.RequestKind*).
@@ -633,6 +640,29 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 		rp.normalised = false
 		p.mu.Unlock()
 	}
+	// The call's grant (aiac-intent #281), on the VM's egress registration before the guest can run anything, and
+	// cleared however the Exec ends: the clear is deferred after the destroy, so it runs first. A grant that cannot
+	// be set fails the Exec here, before the command.
+	if e.Kind == ExecKindCommand && len(e.Grant) > 0 {
+		rb, ok := vm.(egressRebinder)
+		if !ok {
+			return Result{}, p.refuse(RefuseEgressGrant, "grant for %q: %v", key, errNoEgress)
+		}
+		if err := rb.RebindEgress(runCtx, e.Grant); err != nil {
+			if cErr := p.classify(ctx, &timedOut, timeoutS); cErr != nil {
+				return Result{}, cErr
+			}
+			return Result{}, p.refuse(RefuseEgressGrant, "grant for %q: egress rebind: %v", key, err)
+		}
+		defer func() {
+			// Not runCtx: an aborted or timed-out Exec must still clear its grant. RebindEgress bounds the call.
+			if err := rb.RebindEgress(context.WithoutCancel(ctx), nil); err != nil {
+				log.Printf("vmpool: egress clear of the grant of %s for %q: %v (the VM is destroyed next, which unregisters it)",
+					vmID(vm), key, err)
+			}
+		}()
+	}
+
 	t0 = p.clk.Now()
 	resumeErr := vm.Resume(runCtx)
 	if ph != nil {

@@ -428,7 +428,29 @@ export interface Exec {
    * code the authority could not read still cannot reach what the session may never read. Absent (or empty) means
    * today's whole workspace. The microVM tier honours it for a per-exec command; the container tier ignores it.
    */
-  scope: ExecScope | undefined;
+  scope:
+    | ExecScope
+    | undefined;
+  /**
+   * The call's grant (Sentry on Moca, aiac-intent #281), ADDITIVE. The brokered credentials the authority that
+   * decided the call lends it, each for one host, path prefix and set of methods. The worker hands it to the VM's
+   * egress registration (egress.v1 Rebind) before the command runs and clears it when the Exec ends, so egress puts
+   * the real credential into this call's matching requests only; the guest never holds it. Absent (or empty)
+   * means nothing is lent. The microVM tier honours it for a per-exec command; a lease and the container tier
+   * ignore it, and the relay clears it on the sandbox path, where no authority set it.
+   */
+  grant: Grant[];
+}
+
+/**
+ * One brokered credential lent to one call (aiac-intent #281). host is host[:port] (port 443 when absent);
+ * path_prefix is matched on a '/' boundary; methods are the HTTP methods it may carry (none: no request).
+ */
+export interface Grant {
+  credential: string;
+  host: string;
+  pathPrefix: string;
+  methods: string[];
 }
 
 /**
@@ -1336,6 +1358,7 @@ function createBaseExec(): Exec {
     process: undefined,
     cacheDropAfterS: 0,
     scope: undefined,
+    grant: [],
   };
 }
 
@@ -1382,6 +1405,9 @@ export const Exec: MessageFns<Exec> = {
     }
     if (message.scope !== undefined) {
       ExecScope.encode(message.scope, writer.uint32(114).fork()).join();
+    }
+    for (const v of message.grant) {
+      Grant.encode(v!, writer.uint32(122).fork()).join();
     }
     return writer;
   },
@@ -1505,6 +1531,14 @@ export const Exec: MessageFns<Exec> = {
           message.scope = ExecScope.decode(reader, reader.uint32());
           continue;
         }
+        case 15: {
+          if (tag !== 122) {
+            break;
+          }
+
+          message.grant.push(Grant.decode(reader, reader.uint32()));
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1530,6 +1564,7 @@ export const Exec: MessageFns<Exec> = {
       process: isSet(object.process) ? ProcessArgs.fromJSON(object.process) : undefined,
       cacheDropAfterS: isSet(object.cacheDropAfterS) ? globalThis.Number(object.cacheDropAfterS) : 0,
       scope: isSet(object.scope) ? ExecScope.fromJSON(object.scope) : undefined,
+      grant: globalThis.Array.isArray(object?.grant) ? object.grant.map((e: any) => Grant.fromJSON(e)) : [],
     };
   },
 
@@ -1577,6 +1612,9 @@ export const Exec: MessageFns<Exec> = {
     if (message.scope !== undefined) {
       obj.scope = ExecScope.toJSON(message.scope);
     }
+    if (message.grant?.length) {
+      obj.grant = message.grant.map((e) => Grant.toJSON(e));
+    }
     return obj;
   },
 
@@ -1603,6 +1641,115 @@ export const Exec: MessageFns<Exec> = {
     message.scope = (object.scope !== undefined && object.scope !== null)
       ? ExecScope.fromPartial(object.scope)
       : undefined;
+    message.grant = object.grant?.map((e) => Grant.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseGrant(): Grant {
+  return { credential: "", host: "", pathPrefix: "", methods: [] };
+}
+
+export const Grant: MessageFns<Grant> = {
+  encode(message: Grant, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.credential !== "") {
+      writer.uint32(10).string(message.credential);
+    }
+    if (message.host !== "") {
+      writer.uint32(18).string(message.host);
+    }
+    if (message.pathPrefix !== "") {
+      writer.uint32(26).string(message.pathPrefix);
+    }
+    for (const v of message.methods) {
+      writer.uint32(34).string(v!);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): Grant {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    let end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseGrant();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.credential = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.host = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.pathPrefix = reader.string();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.methods.push(reader.string());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): Grant {
+    return {
+      credential: isSet(object.credential) ? globalThis.String(object.credential) : "",
+      host: isSet(object.host) ? globalThis.String(object.host) : "",
+      pathPrefix: isSet(object.pathPrefix) ? globalThis.String(object.pathPrefix) : "",
+      methods: globalThis.Array.isArray(object?.methods) ? object.methods.map((e: any) => globalThis.String(e)) : [],
+    };
+  },
+
+  toJSON(message: Grant): unknown {
+    const obj: any = {};
+    if (message.credential !== "") {
+      obj.credential = message.credential;
+    }
+    if (message.host !== "") {
+      obj.host = message.host;
+    }
+    if (message.pathPrefix !== "") {
+      obj.pathPrefix = message.pathPrefix;
+    }
+    if (message.methods?.length) {
+      obj.methods = message.methods;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<Grant>, I>>(base?: I): Grant {
+    return Grant.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<Grant>, I>>(object: I): Grant {
+    const message = createBaseGrant();
+    message.credential = object.credential ?? "";
+    message.host = object.host ?? "";
+    message.pathPrefix = object.pathPrefix ?? "";
+    message.methods = object.methods?.map((e) => e) || [];
     return message;
   },
 };
