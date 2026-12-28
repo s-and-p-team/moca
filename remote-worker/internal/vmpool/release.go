@@ -69,9 +69,9 @@ func (p *pool) Release(_ context.Context, key string) (ReleaseOutcome, error) {
 		p.counters.released(ReleaseKeptBusy)
 		return ReleaseKeptBusy, nil
 	}
-	tomb, err := p.detachRunLocked(key, rp)
-	if err == nil && tomb != "" {
-		b.dirs = append(b.dirs, tomb)
+	tombs, err := p.detachRunLocked(key, rp)
+	if err == nil {
+		b.dirs = append(b.dirs, tombs...)
 	}
 	left := p.enqueueReclaimLocked(b)
 	p.mu.Unlock()
@@ -86,16 +86,16 @@ func (p *pool) Release(_ context.Context, key string) (ReleaseOutcome, error) {
 // detachRunLocked detaches rp's workspace and drops the run, retiring its lease state as
 // the sweep does. On a detach error the run is kept (the sweep retries), and the error is
 // returned. Caller holds p.mu.
-func (p *pool) detachRunLocked(key string, rp *runPool) (string, error) {
-	tomb, err := detachWorkspace(rp.dir)
+func (p *pool) detachRunLocked(key string, rp *runPool) ([]string, error) {
+	tombs, err := p.detachRunDirs(key, rp.dir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	p.dropRunLocked(key, rp)
 	if p.cfg.LeaseEnabled { // as the sweep does: see sweepOnce
 		retireLeaseState(p.cfg.WorkspaceRoot, key, p.leaseStateIfAnyLocked(rp))
 	}
-	return tomb, nil
+	return tombs, nil
 }
 
 // dropRunLocked removes key's run from the map, and from pendingReleases if a Release
@@ -148,11 +148,11 @@ func (p *pool) releaseIfPending(key string) {
 		tm.Stop()
 	}
 	rp.pending = nil
-	tomb, err := p.detachRunLocked(key, rp)
+	tombs, err := p.detachRunLocked(key, rp)
 	if err != nil {
 		log.Printf("vmpool: release %q after its Exec: detach: %v; the sweep retries", key, err)
-	} else if tomb != "" {
-		b.dirs = append(b.dirs, tomb)
+	} else {
+		b.dirs = append(b.dirs, tombs...)
 	}
 	left := p.enqueueReclaimLocked(b)
 	p.mu.Unlock()

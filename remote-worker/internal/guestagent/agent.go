@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -362,6 +363,10 @@ func (a *Agent) ServeConn(rw io.ReadWriteCloser) error {
 		// A store a VM left when it died in a scoped command: its paths come back before any command, scoped or
 		// not, so turning the scope off never leaves them hidden (scope_linux.go). One lstat when there is none.
 		err = fmt.Errorf("guest-agent: scope: restore what a dead VM left: %w", err)
+	} else if req.Kind == RequestKindFilter {
+		// The workspace's policy filter (aiac-intent #280, filter.go): as root, before the session's first tool
+		// call. The originals go back in KindResult frames, never on stdout.
+		end, err = a.runFilter(stdin, w)
 	} else if len(req.Hide) > 0 || len(req.Read) > 0 || len(req.Write) > 0 {
 		// A scoped command (aiac-intent #248, #249): it runs in its own view of the workspace (hidden, read-only
 		// and writable paths), as the exec identity in a fresh child, never on the parked root shell
@@ -725,6 +730,43 @@ func (w *frameWriter) notice(msg string) {
 		return
 	}
 	_ = WriteFrame(w.rw, KindStderr, []byte(msg))
+}
+
+// result writes a filter's result as KindResult frames of at most MaxFrame bytes each, ahead of the End. Nothing
+// is written once the terminal frame has gone out.
+func (w *frameWriter) result(b []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.sealed {
+		return errors.New("guest-agent: result after the terminal frame")
+	}
+	for off := 0; off < len(b); off += MaxFrame {
+		if err := WriteFrame(w.rw, KindResult, b[off:min(off+MaxFrame, len(b))]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runFilter applies the filter spec stdin carries to the workspace and sends the originals as the request's
+// result. Any error fails the request (applyFilter leaves the originals in place when it can).
+func (a *Agent) runFilter(stdin []byte, w *frameWriter) (End, error) {
+	spec, err := ParseFilterSpec(stdin)
+	if err != nil {
+		return End{}, fmt.Errorf("guest-agent: %w", err)
+	}
+	res, err := applyFilter(a.opts.WorkDir, spec)
+	if err != nil {
+		return End{}, fmt.Errorf("guest-agent: %w", err)
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return End{}, fmt.Errorf("guest-agent: filter: encode the result: %w", err)
+	}
+	if err := w.result(b); err != nil {
+		return End{}, fmt.Errorf("guest-agent: filter: send the result: %w", err)
+	}
+	return End{ExitCode: 0}, nil
 }
 
 // dropStdout counts n stdout bytes the agent cut before emitting, as dropped.

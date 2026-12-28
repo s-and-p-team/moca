@@ -58,6 +58,9 @@ export function claimsToExecMode(
 export type ExecKindName =
   'command' | 'process_start' | 'process_list' | 'process_logs' | 'process_stop';
 
+/** The harness's filter (aiac-intent #280), named on its audit line; never a sandbox token's kind. */
+const FILTER_KIND_NAME = 'filter';
+
 const EXEC_KIND_NAME: Readonly<Partial<Record<number, ExecKindName>>> = {
   [ExecKind.EXEC_KIND_COMMAND]: 'command',
   [ExecKind.EXEC_KIND_PROCESS_START]: 'process_start',
@@ -100,7 +103,7 @@ export interface AuditLine {
   /** The client's correlation id, from gRPC metadata `x-moca-call-id`, when it is valid (callIdFrom). */
   call_id?: string;
   /** `unknown(<n>)` for a kind this relay does not know (the worker's form, ruling P5-R22). */
-  kind?: ExecKindName | `unknown(${number})`;
+  kind?: ExecKindName | typeof FILTER_KIND_NAME | `unknown(${number})`;
   process?: string;
   ms: number;
   outcome: AuditOutcome;
@@ -317,7 +320,15 @@ export function makeAudit(write: ((line: string) => void) | undefined, withComma
           req_id: l.req_id,
           ...(l.wid !== undefined ? { wid: l.wid } : {}),
           ...(l.call_id !== undefined ? { call_id: l.call_id } : {}),
-          ...(l.kind !== undefined ? { kind: kind ?? `unknown(${l.kind})` } : {}),
+          ...(l.kind !== undefined
+            ? {
+                kind:
+                  kind ??
+                  (l.kind === ExecKind.EXEC_KIND_FILTER && l.caller === 'harness'
+                    ? FILTER_KIND_NAME
+                    : `unknown(${l.kind})`),
+              }
+            : {}),
           ...(proc !== undefined ? { process: proc } : {}),
           ms: Math.max(0, Date.now() - t0),
           outcome: l.outcome,

@@ -71,6 +71,10 @@ const (
 	ExecKindProcessList  ExecKind = ga.RequestKindProcessList
 	ExecKindProcessLogs  ExecKind = ga.RequestKindProcessLogs
 	ExecKindProcessStop  ExecKind = ga.RequestKindProcessStop
+	// ExecKindFilter is the workspace's policy filter (aiac-intent #280, filtered.go): Stdin is the filter spec,
+	// the guest puts each named file's stand-in in its place, and the pool keeps the originals in the run's
+	// host store. Per-exec only, and not a process kind.
+	ExecKindFilter ExecKind = ga.RequestKindFilter
 
 	// execKindProcessStopAll is host-only: the pool sends it when a lease leaves level 2
 	// (stopTrackedUnderGate), and no Exec carries it. Not a process kind (isProcess).
@@ -233,6 +237,8 @@ type pool struct {
 
 	mu   notifyMutex
 	runs map[string]*runPool
+	// filterLocks holds one filter Exec per run at a time (beginFilter, aiac-intent #280).
+	filterLocks keyedMutex
 	// released holds each workspace_key a Release named, with when, so an Exec for it is
 	// refused (RefuseReleased). Entries expire after WorkspaceIdle (release.go): by then
 	// idle reclaim would have removed the workspace anyway, and a later Exec is in the
@@ -454,7 +460,20 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	// Release that met this Exec in flight left the run marked (releaseOnIdle); the
 	// workspace is freed here, as soon as nothing uses it, not at WorkspaceIdle.
 	defer p.releaseIfPending(key)
-	if e.Kind != ExecKindCommand {
+	var filterSpec ga.FilterSpec
+	if e.Kind == ExecKindFilter {
+		// The workspace's policy filter (aiac-intent #280, filtered.go): held under the run's filter lock until this
+		// Exec ends, the store written below once the guest has answered. A run filtered already is done.
+		spec, unlock, done, err := p.beginFilter(key, e)
+		if err != nil {
+			return Result{}, err
+		}
+		defer unlock()
+		if done {
+			return Result{}, nil
+		}
+		filterSpec = spec
+	} else if e.Kind != ExecKindCommand {
 		// Before the lease guard: a process kind on a snapshot without
 		// lease-processes-v1 is lease_unsupported whatever its mode, and nothing of it
 		// reaches the guest (Review Focus 5).
@@ -698,12 +717,21 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 		TimeoutS:  timeoutS,
 		Streaming: e.Streaming,
 		CapBytes:  OutputCapBytes,
+		Kind:      e.Kind, // a command or a filter: the per-exec path serves no other kind
 		Hide:      e.Hide,
 		Read:      e.Read,
 		Write:     e.Write,
 		// The pool's word that the guest may skip the ownership pass (aiac-intent #276).
 		WorkspaceNormalised: vouched,
 	}, out)
+	if e.Kind == ExecKindFilter {
+		// Under the gate and while the Exec is in flight, so no sweep or Release removes the run's workspace
+		// before its store exists: the two go together (detachRunDirs). The originals never leave the pool.
+		if runErr == nil {
+			runErr = p.storeFiltered(key, filterSpec, res)
+		}
+		res.Filtered = nil
+	}
 	if phaseLog != nil && len(res.ScopeUs) > 0 {
 		logScopePhases(key, vouched, res.ScopeUs)
 	}
@@ -1086,10 +1114,10 @@ func (p *pool) Reclaim(ctx context.Context, key string) error {
 	}
 	rp.pending = nil
 	busy := rp.busy()
-	var tomb string
+	var tombs []string
 	var detachErr error
 	if !busy {
-		if tomb, detachErr = detachWorkspace(rp.dir); detachErr == nil {
+		if tombs, detachErr = p.detachRunDirs(key, rp.dir); detachErr == nil {
 			p.dropRunLocked(key, rp)
 			if p.cfg.LeaseEnabled { // as the sweep does: see sweepOnce
 				retireLeaseState(p.cfg.WorkspaceRoot, key, p.leaseStateIfAnyLocked(rp))
@@ -1112,7 +1140,13 @@ func (p *pool) Reclaim(ctx context.Context, key string) error {
 	case detachErr != nil:
 		return detachErr
 	}
-	return removeWorkspace(tomb)
+	var err error
+	for _, tomb := range tombs {
+		if rerr := removeWorkspace(tomb); rerr != nil && err == nil {
+			err = rerr
+		}
+	}
+	return err
 }
 
 func (p *pool) Stats() Stats {

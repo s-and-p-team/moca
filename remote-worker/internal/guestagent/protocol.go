@@ -48,6 +48,10 @@ const (
 	KindStderr Kind = 0x12
 	KindEnd    Kind = 0x13 // payload: JSON End. The ONLY success signal
 	KindError  Kind = 0x14 // payload: UTF-8 message
+	// KindResult: payload, a slice of a filter request's result (a JSON FilterResult, split
+	// across as many frames as it needs), sent before its End. Only a filter request's answer
+	// carries it; the host refuses it on any other (aiac-intent #280).
+	KindResult Kind = 0x15
 )
 
 // Request is one command to run in this VM. There is exactly one per connection,
@@ -131,6 +135,10 @@ const (
 	RequestKindProcessLogs    = "process_logs"
 	RequestKindProcessStop    = "process_stop"
 	RequestKindProcessStopAll = "process_stop_all"
+	// RequestKindFilter is the policy filter of the workspace (aiac-intent #280, filter.go): stdin carries the
+	// filter spec, the agent puts each named file's stand-in in its place as root, and answers the originals
+	// in KindResult frames before its End. Per-exec only.
+	RequestKindFilter = "filter"
 )
 
 // ProcessArgs are a process kind's arguments (spec §7). Which apply depends on the

@@ -170,6 +170,8 @@ func specKind(s wexec.Spec) (ExecKind, error) {
 		return ExecKindProcessLogs, nil
 	case wexec.KindProcessStop:
 		return ExecKindProcessStop, nil
+	case wexec.KindFilter:
+		return ExecKindFilter, nil
 	}
 	detail, ok := wexec.UnknownKind(s.Kind)
 	if !ok {

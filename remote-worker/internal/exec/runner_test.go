@@ -105,6 +105,7 @@ func TestBashRunnerRefusesProcessKinds(t *testing.T) {
 		{wexec.KindProcessList, "lease_unsupported: this worker has no lease mode"},
 		{wexec.KindProcessLogs, "lease_unsupported: this worker has no lease mode"},
 		{wexec.KindProcessStop, "lease_unsupported: this worker has no lease mode"},
+		{wexec.KindFilter, "lease_unsupported: this worker cannot filter a workspace (the microVM tier does)"},
 		{"unknown(9)", "lease_unsupported: unknown exec kind 9"},
 		{"process_stop_all", `lease_unsupported: unknown exec kind "process_stop_all"`},
 	}

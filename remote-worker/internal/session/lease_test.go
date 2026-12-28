@@ -540,6 +540,7 @@ func TestSpecCarriesKindAndProcessArgs(t *testing.T) {
 		{"process_list", pb.ExecKind_EXEC_KIND_PROCESS_LIST, "process_list"},
 		{"process_logs", pb.ExecKind_EXEC_KIND_PROCESS_LOGS, "process_logs"},
 		{"process_stop", pb.ExecKind_EXEC_KIND_PROCESS_STOP, "process_stop"},
+		{"filter", pb.ExecKind_EXEC_KIND_FILTER, wexec.KindFilter},
 		{"unknown", pb.ExecKind(42), "unknown(42)"},
 	}
 	for _, tc := range cases {

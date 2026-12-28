@@ -10,6 +10,7 @@ import {
 import { makeReqIdSource } from './req-id.js';
 import {
   Exec,
+  ExecKind,
   Stream,
   type AbortRequest,
   type ExecEvent,
@@ -91,6 +92,8 @@ export function GrpcRelayTransport(
           // for every caller not on the microVM path, e.g. the container worker, which
           // ignores this field entirely). See the opts.workspaceKey doc comment above.
           workspaceKey: opts.workspaceKey ?? '',
+          // The workspace's policy filter (aiac-intent #280); a command otherwise, as before.
+          ...(execOpts.kind === 'filter' ? { kind: ExecKind.EXEC_KIND_FILTER } : {}),
           // The call's scope, when the call's authority named one (#248, #249); absent otherwise, as before.
           ...(execOpts.scope && scopeNamesAnything(execOpts.scope)
             ? {

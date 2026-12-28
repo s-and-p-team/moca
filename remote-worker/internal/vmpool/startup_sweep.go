@@ -80,20 +80,22 @@ func (p *pool) startupSweep() (swept, tombs int) {
 			unshaped = append(unshaped, name)
 			continue
 		}
-		tomb, err := detachWorkspace(path)
+		tombs, err := p.detachRunDirs(name, path)
 		if err != nil {
 			log.Printf("vmpool: startup sweep: detach %s: %v; kept", path, err)
 			continue
 		}
-		if tomb == "" {
+		if len(tombs) == 0 {
 			continue
 		}
-		b.dirs = append(b.dirs, tomb)
+		b.dirs = append(b.dirs, tombs...)
 		detached = append(detached, path)
 		swept++
 		// As the idle sweep does: the key's mode and epoch outlive its workspace.
 		retireLeaseState(p.cfg.WorkspaceRoot, name, loadLeaseStateIfAny(p.cfg.WorkspaceRoot, name))
 	}
+	// The filtered stores' tombstones and half-written stores (aiac-intent #280): none is this process's.
+	b.dirs = append(b.dirs, p.filteredLeftovers()...)
 	left := p.enqueueReclaimLocked(b)
 	p.mu.Unlock()
 	for _, path := range detached {

@@ -888,3 +888,15 @@ func TestRunnerMapsTrackedToProto(t *testing.T) {
 		t.Error("no tracked processes map to a non-nil list")
 	}
 }
+
+// A filter Spec (aiac-intent #280) reaches the pool as a filter Exec, its spec as stdin.
+func TestRunnerForwardsAFilter(t *testing.T) {
+	p, _, _ := testPool(t)
+	spy := &spyPool{Pool: p}
+	_, _ = Runner{Pool: spy}.Run(t.Context(), wexec.Spec{ReqID: 1, WorkspaceKey: "k", Kind: wexec.KindFilter, Stdin: []byte("{}")}, newLeaseSink())
+	spy.mu.Lock()
+	defer spy.mu.Unlock()
+	if len(spy.got) != 1 || spy.got[0].Kind != ExecKindFilter || string(spy.got[0].Stdin) != "{}" {
+		t.Fatalf("pool saw %+v, want one filter Exec with the spec", spy.got)
+	}
+}

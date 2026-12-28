@@ -107,6 +107,10 @@ const (
 	// RefuseEgressGrant is an Exec whose grant (aiac-intent #281) could not be set on its VM's egress
 	// registration: no egress on the VM, or a failed Rebind. The command never runs.
 	RefuseEgressGrant RefusalReason = "egress-grant"
+	// RefuseFilter is a filter Exec (aiac-intent #280) the pool could not complete: a spec it cannot read, a
+	// mode other than per-exec, a guest result it does not trust, or a host store it could not write. The
+	// harness fails the turn on it: no tool call runs on a workspace that is not filtered.
+	RefuseFilter RefusalReason = "filter"
 )
 
 // RefusalError carries a reason to microvm-worker, which counts it and returns an
