@@ -3,6 +3,7 @@
 package guestagent
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -22,6 +23,7 @@ type filterTarget struct {
 	orig     []byte
 	standIn  []byte
 	creds    map[string]string
+	already  bool // the file held exactly its stand-in: an earlier filter took it out, and it is left as it is
 	uid, gid int
 	perm     fs.FileMode
 	tmp      string
@@ -36,6 +38,9 @@ type filterTarget struct {
 // each renamed over its original, and each directory fsynced. So a failure before the renames (a read, a write, a
 // file too large) leaves every original in place and removes every temporary file: the request fails and nothing
 // is half-written. A rename failing part-way (the same directory, so only an I/O error) fails the request too.
+//
+// A file that already holds exactly its stand-in (an earlier filter took it out) is left untouched and reported
+// with StandIn set, so the host keeps the original it stored then rather than the stand-in's bytes.
 func applyFilter(root string, spec FilterSpec) (FilterResult, error) {
 	res := FilterResult{Files: []FilteredFile{}}
 	if len(spec.Files) == 0 {
@@ -89,7 +94,10 @@ func applyFilter(root string, spec FilterSpec) (FilterResult, error) {
 			cleanup()
 			return FilterResult{}, fmt.Errorf("filter: the files to take out exceed %d bytes", maxFilterTotalBytes)
 		}
-		t.standIn, t.creds = standInFor(t.rule, t.orig)
+		t.standIn, t.creds = StandInFor(t.rule, t.orig)
+		if t.already = bytes.Equal(t.standIn, t.orig); t.already {
+			continue // filtered before: nothing to write, and its bytes are no original
+		}
 		if err := writeStandIn(t); err != nil {
 			cleanup()
 			return FilterResult{}, fmt.Errorf("filter: %s: write the stand-in: %w", t.rel, err)
@@ -97,6 +105,9 @@ func applyFilter(root string, spec FilterSpec) (FilterResult, error) {
 	}
 	dirs := map[string]bool{}
 	for _, t := range targets {
+		if t.already {
+			continue
+		}
 		if err := os.Rename(t.tmp, t.abs); err != nil {
 			cleanup()
 			return FilterResult{}, fmt.Errorf("filter: %s: put the stand-in in place: %w", t.rel, err)
@@ -111,7 +122,7 @@ func applyFilter(root string, spec FilterSpec) (FilterResult, error) {
 	}
 	sort.Slice(targets, func(i, j int) bool { return targets[i].rel < targets[j].rel })
 	for _, t := range targets {
-		f := FilteredFile{Path: t.rel, Outcome: t.rule.Outcome, Kind: t.rule.Kind, Bytes: t.orig}
+		f := FilteredFile{Path: t.rel, Outcome: t.rule.Outcome, Kind: t.rule.Kind, Bytes: t.orig, StandIn: t.already}
 		if t.rule.Outcome == FilterBrokered {
 			f.Credentials = t.creds // a blocked file's credentials are never handed on
 		}

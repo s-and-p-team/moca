@@ -318,3 +318,83 @@ func driveFilter(t *testing.T, a *Agent, req Request, stdin []byte) (stdout stri
 		}
 	}
 }
+
+// A re-filter (a workspace reset, a project seeded late): a file that already holds exactly its stand-in is
+// flagged and left as it is, so the host keeps the original it stored before; a re-seeded real file is not
+// flagged, and is taken out again.
+func TestApplyFilterFlagsAFileThatAlreadyHoldsItsStandIn(t *testing.T) {
+	root := t.TempDir()
+	env := writeFile(t, root, ".env", "# api\nCOMPANY_API_TOKEN=tok-123\n", 0o640)
+	pem := writeFile(t, root, "deploy/deploy_key.pem", demoPEM, 0o600)
+	spec := mustSpec(t, demoFilterSpec)
+
+	first, err := applyFilter(root, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range first.Files {
+		if f.StandIn {
+			t.Errorf("first filter: %s flagged as a stand-in; it held its original", f.Path)
+		}
+	}
+	envStand, pemStand := readFile(t, env), readFile(t, pem)
+
+	again, err := applyFilter(root, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []FilteredFile{
+		{Path: ".env", Outcome: "brokered", Kind: "env", Bytes: []byte(envStand), StandIn: true,
+			Credentials: map[string]string{"COMPANY_API_TOKEN": "company-api"}},
+		{Path: "deploy/deploy_key.pem", Outcome: "blocked", Kind: "file", Bytes: []byte(pemStand), StandIn: true},
+	}
+	if !reflect.DeepEqual(again.Files, want) {
+		t.Fatalf("re-filter result =\n%+v\nwant\n%+v", again.Files, want)
+	}
+	if readFile(t, env) != envStand || readFile(t, pem) != pemStand {
+		t.Fatal("a re-filter changed a stand-in")
+	}
+
+	// The reset re-seeds both files with real content: neither is flagged.
+	writeFile(t, root, ".env", "COMPANY_API_TOKEN=tok-456\n", 0o640)
+	writeFile(t, root, "deploy/deploy_key.pem", newThrowawayKeyPEM(), 0o600)
+	reseeded, err := applyFilter(root, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range reseeded.Files {
+		if f.StandIn {
+			t.Errorf("re-seeded %s flagged as a stand-in", f.Path)
+		}
+	}
+	if got := string(reseeded.Files[0].Bytes); got != "COMPANY_API_TOKEN=tok-456\n" {
+		t.Errorf("re-seeded .env original = %q", got)
+	}
+	if readFile(t, env) != "COMPANY_API_TOKEN=stand-in\n" || readFile(t, pem) != pemStand {
+		t.Errorf("the re-seeded files are not their stand-ins: %q, %q", readFile(t, env), readFile(t, pem))
+	}
+	assertNoTempFiles(t, root)
+}
+
+// The flag is exact: a file that only looks filtered (a real value beside stand-ins, a PEM block with a body
+// besides stand-in) is not a stand-in.
+func TestHoldsStandInIsExact(t *testing.T) {
+	envRule, _ := mustSpec(t, demoFilterSpec).Rule(".env")
+	pemRule, _ := mustSpec(t, demoFilterSpec).Rule("k.pem")
+	for _, c := range []struct {
+		rule FilterRule
+		body string
+		want bool
+	}{
+		{envRule, "# c\nCOMPANY_API_TOKEN=stand-in\nexport B=stand-in\n", true},
+		{envRule, "COMPANY_API_TOKEN=stand-in\nB=real\n", false},
+		{envRule, "COMPANY_API_TOKEN=stand-in\nnot a name line\n", false},
+		{pemRule, "-----BEGIN OPENSSH PRIVATE KEY-----\nstand-in\n-----END OPENSSH PRIVATE KEY-----\n", true},
+		{pemRule, strings.Replace(demoPEM, "-----\n", "-----\nstand-in\n", 1), false}, // a stand-in line, then the key
+		{pemRule, demoPEM, false},
+	} {
+		if got := HoldsStandIn(c.rule, []byte(c.body)); got != c.want {
+			t.Errorf("HoldsStandIn(%s, %q) = %v, want %v", c.rule.Kind, c.body, got, c.want)
+		}
+	}
+}

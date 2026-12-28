@@ -9,8 +9,9 @@ import { forLog } from './sandbox-affinity.js';
  * filter Exec carrying it: the microVM worker puts each file's stand-in in its place and keeps the originals in
  * the host's root-only store for the run (contracts C2, C3). Once per workspace: a marker in the workspace
  * (FILTER_MARKER, like the seed's) says the filter ran, and a workspace reset, which has no marker, is filtered
- * again. The worker refuses to filter a run whose store exists, so a lost marker costs one Exec, never the
- * originals.
+ * again. The marker is only an optimisation: the worker merges a filter of a run whose store exists into it (a file
+ * that already holds its stand-in keeps its stored original), so a lost marker costs one Exec that changes nothing,
+ * never the originals.
  *
  * Fail closed: a filter that cannot be fetched or applied fails the turn (SentryFilterError), so no tool call runs
  * on a workspace that was not filtered. With Sentry off (SH_SENTRY_URL unset) nothing here runs.
@@ -146,7 +147,7 @@ export type FilterOutcome = 'already' | 'empty' | 'filtered';
 /**
  * The turn's filter step: nothing when the workspace carries the marker, else the session's filter fetched from
  * Sentry and, when it names any file, applied by one filter Exec; then the marker. Throws SentryFilterError on any
- * failure but the marker's own write (the store then exists, so the next turn's filter runs nothing).
+ * failure but the marker's own write (the next turn's filter then runs again and changes nothing).
  */
 export async function filterWorkspace(
   transport: Pick<SandboxTransport, 'exec'>,
@@ -182,7 +183,7 @@ export async function filterWorkspace(
     const mark = await transport.exec(buildFilterMarkScript(dir), { timeout: 30 });
     if (mark.exitCode !== 0) throw new Error(`exit ${mark.exitCode ?? 'none'}`);
   } catch (err) {
-    // The workspace is filtered: the next turn checks again, and the worker runs nothing for a filtered run.
+    // The workspace is filtered: the next turn filters again, and the worker keeps what it stored.
     console.warn(
       `sentry filter: session ${forLog(sessionId)}: could not leave the marker (${forLog(String((err as Error)?.message ?? err))})`,
     );

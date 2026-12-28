@@ -49,9 +49,15 @@ func testFilterResult(t *testing.T, files ...ga.FilteredFile) []byte {
 // filterPool is testPool with its FilteredRoot, and a guest that answers a filter with result.
 func filterPool(t *testing.T, result []byte) (Pool, *fakeLauncher, *fakeClock, string, *atomic.Int32) {
 	t.Helper()
+	return filterPoolSeq(t, func(int) []byte { return result })
+}
+
+// filterPoolSeq is filterPool with a guest that answers its n-th filter (from 1) with result(n).
+func filterPoolSeq(t *testing.T, result func(n int) []byte) (Pool, *fakeLauncher, *fakeClock, string, *atomic.Int32) {
+	t.Helper()
 	p, lc, clk := testPool(t)
 	root := p.(*pool).cfg.FilteredRoot
-	var runs atomic.Int32
+	var runs, filters atomic.Int32
 	lc.setRunFn(func(_ *fakeVM, c Command, _ Sink) (Result, error) {
 		runs.Add(1)
 		if c.Kind != ExecKindFilter {
@@ -60,7 +66,7 @@ func filterPool(t *testing.T, result []byte) (Pool, *fakeLauncher, *fakeClock, s
 		if string(c.Stdin) != testFilterSpec {
 			t.Errorf("the guest got stdin %q, want the spec", c.Stdin)
 		}
-		return Result{Filtered: result}, nil
+		return Result{Filtered: result(int(filters.Add(1)))}, nil
 	})
 	return p, lc, clk, root, &runs
 }
@@ -137,23 +143,287 @@ func TestAFilterExecWritesTheRunsStoreAsC3(t *testing.T) {
 	}
 }
 
-// A second filter of the same run (its marker lost, a retried turn) never reaches the guest: it would read the
-// stand-ins and lose the originals.
-func TestAFilterOfAFilteredRunRunsNothing(t *testing.T) {
-	p, _, _, root, runs := filterPool(t, testFilterResult(t))
+// The files of the demo's result as a re-filter finds them: each holding its stand-in, flagged.
+func standInFile(t *testing.T, path string, orig []byte) ga.FilteredFile {
+	t.Helper()
+	spec, err := ga.ParseFilterSpec([]byte(testFilterSpec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule, _ := spec.Rule(path)
+	b, creds := ga.StandInFor(rule, orig)
+	if rule.Outcome != ga.FilterBrokered {
+		creds = nil
+	}
+	return ga.FilteredFile{Path: path, Outcome: rule.Outcome, Kind: rule.Kind, Bytes: b, Credentials: creds, StandIn: true}
+}
+
+func demoEnv(value string) ga.FilteredFile {
+	return ga.FilteredFile{Path: ".env", Outcome: "brokered", Kind: "env", Bytes: []byte("COMPANY_API_TOKEN=" + value + "\n"),
+		Credentials: map[string]string{"COMPANY_API_TOKEN": "company-api"}}
+}
+
+func readStore(t *testing.T, root, key, rel string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, key, rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func readManifest(t *testing.T, root, key string) filterManifest {
+	t.Helper()
+	var m filterManifest
+	if err := json.Unmarshal([]byte(readStore(t, root, key, "manifest.json")), &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func assertOnlyTheStore(t *testing.T, root string) {
+	t.Helper()
+	if ents, _ := os.ReadDir(root); len(ents) != 1 {
+		t.Errorf("FilteredRoot holds %v, want only the store (no half-written or replaced one)", ents)
+	}
+}
+
+// A second filter of the same run (its marker lost, a retried turn) finds every file holding its stand-in: it
+// keeps the stored originals and writes nothing.
+func TestAReFilterThatFindsOnlyStandInsChangesNothing(t *testing.T) {
+	p, _, _, root, runs := filterPoolSeq(t, func(n int) []byte {
+		if n == 1 {
+			return testFilterResult(t)
+		}
+		return testFilterResult(t, standInFile(t, ".env", []byte("COMPANY_API_TOKEN=tok-123\n")),
+			standInFile(t, "deploy/deploy_key.pem", []byte(testPEM)))
+	})
 	if _, err := execFilter(p, "run-a"); err != nil {
 		t.Fatal(err)
 	}
-	before, _ := os.ReadFile(filepath.Join(root, "run-a", "files/.env"))
+	before, err := os.Stat(filepath.Join(root, "run-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := execFilter(p, "run-a"); err != nil {
 		t.Fatalf("second filter: %v", err)
 	}
-	if runs.Load() != 1 {
-		t.Fatalf("the guest ran %d filters, want 1", runs.Load())
+	if runs.Load() != 2 {
+		t.Fatalf("the guest ran %d filters, want 2", runs.Load())
 	}
-	if after, _ := os.ReadFile(filepath.Join(root, "run-a", "files/.env")); string(after) != string(before) {
-		t.Fatalf("the store changed: %q -> %q", before, after)
+	after, err := os.Stat(filepath.Join(root, "run-a"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	if !os.SameFile(before, after) {
+		t.Error("the store was rewritten by a filter that found nothing new")
+	}
+	if got := readStore(t, root, "run-a", "files/.env"); got != "COMPANY_API_TOKEN=tok-123\n" {
+		t.Errorf("files/.env = %q; the stored original is kept", got)
+	}
+	if got := readStore(t, root, "run-a", "files/deploy/deploy_key.pem"); got != testPEM {
+		t.Errorf("files/deploy/deploy_key.pem = %q; the stored original is kept", got)
+	}
+	assertOnlyTheStore(t, root)
+}
+
+// A workspace reset re-seeds the project: the re-filter stores the new secret in place of the old one, and keeps
+// the stored original of a file that still holds its stand-in. The store is replaced whole.
+func TestAReFilterAfterAResetStoresTheNewSecretAndKeepsTheUnchangedOriginal(t *testing.T) {
+	p, _, _, root, _ := filterPoolSeq(t, func(n int) []byte {
+		if n == 1 {
+			return testFilterResult(t)
+		}
+		return testFilterResult(t, demoEnv("tok-456"), standInFile(t, "deploy/deploy_key.pem", []byte(testPEM)))
+	})
+	if _, err := execFilter(p, "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	first := readManifest(t, root, "run-a")
+	if _, err := execFilter(p, "run-a"); err != nil {
+		t.Fatalf("re-filter: %v", err)
+	}
+	if got := readStore(t, root, "run-a", "files/.env"); got != "COMPANY_API_TOKEN=tok-456\n" {
+		t.Errorf("files/.env = %q; want the re-seeded secret", got)
+	}
+	if got := readStore(t, root, "run-a", "files/deploy/deploy_key.pem"); got != testPEM {
+		t.Errorf("files/deploy/deploy_key.pem = %q; want the original stored by the first filter, not its stand-in", got)
+	}
+	if m := readManifest(t, root, "run-a"); !reflect.DeepEqual(m, first) {
+		t.Errorf("manifest = %+v, want %+v", m, first)
+	}
+	for _, rel := range []string{"manifest.json", "files/.env", "files/deploy/deploy_key.pem"} {
+		if m := modeOf(t, filepath.Join(root, "run-a", rel)); m.Perm() != 0o600 {
+			t.Errorf("%s mode = %v, want 0600", rel, m)
+		}
+	}
+	if m := modeOf(t, filepath.Join(root, "run-a")); m.Perm() != 0o700 {
+		t.Errorf("store mode = %v, want 0700", m)
+	}
+	assertOnlyTheStore(t, root)
+}
+
+// Stand-in bytes are never stored as an original: a first filter that finds only stand-ins (the files came
+// filtered) writes no store, and a guest whose flag contradicts its bytes is refused, the store left as it was.
+func TestAFilterNeverStoresAStandInAsAnOriginal(t *testing.T) {
+	envStandIn := standInFile(t, ".env", []byte("COMPANY_API_TOKEN=tok-123\n"))
+	p, _, _, root, _ := filterPool(t, testFilterResult(t, envStandIn))
+	if _, err := execFilter(p, "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	if ents, _ := os.ReadDir(root); len(ents) != 0 {
+		t.Fatalf("FilteredRoot holds %v after a filter that found only stand-ins", ents)
+	}
+
+	unflagged := envStandIn
+	unflagged.StandIn = false
+	falselyFlagged := demoEnv("tok-456")
+	falselyFlagged.StandIn = true
+	for name, second := range map[string]ga.FilteredFile{"a stand-in not flagged": unflagged, "an original flagged": falselyFlagged} {
+		t.Run(name, func(t *testing.T) {
+			p, _, _, root, _ := filterPoolSeq(t, func(n int) []byte {
+				if n == 1 {
+					return testFilterResult(t)
+				}
+				return testFilterResult(t, second)
+			})
+			if _, err := execFilter(p, "run-a"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := execFilter(p, "run-a"); ReasonOf(err) != RefuseFilter {
+				t.Fatalf("err = %v, want a %s refusal", err, RefuseFilter)
+			}
+			if got := readStore(t, root, "run-a", "files/.env"); got != "COMPANY_API_TOKEN=tok-123\n" {
+				t.Errorf("files/.env = %q after a refused re-filter", got)
+			}
+			assertOnlyTheStore(t, root)
+		})
+	}
+}
+
+// A filter that matched nothing writes no store, so the run does not count as filtered: a later filter (a project
+// seeded after the first turn) writes it.
+func TestAnEmptyFilterWritesNoStoreAndALaterOneWritesIt(t *testing.T) {
+	p, _, _, root, _ := filterPoolSeq(t, func(n int) []byte {
+		if n == 1 {
+			return testFilterResult(t, []ga.FilteredFile{}...)
+		}
+		return testFilterResult(t)
+	})
+	if _, err := execFilter(p, "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	if ents, _ := os.ReadDir(root); len(ents) != 0 {
+		t.Fatalf("FilteredRoot holds %v after a filter that matched nothing", ents)
+	}
+	if _, err := execFilter(p, "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := readStore(t, root, "run-a", "files/.env"); got != "COMPANY_API_TOKEN=tok-123\n" {
+		t.Errorf("files/.env = %q", got)
+	}
+	assertOnlyTheStore(t, root)
+}
+
+// A project seeded after the first filter: the manifest is the union of what was stored and what is new.
+func TestAReFilterManifestIsTheUnion(t *testing.T) {
+	p, _, _, root, _ := filterPoolSeq(t, func(n int) []byte {
+		if n == 1 {
+			return testFilterResult(t, ga.FilteredFile{Path: "deploy/deploy_key.pem", Outcome: "blocked", Kind: "file", Bytes: []byte(testPEM)})
+		}
+		proj := demoEnv("tok-789")
+		proj.Path = "proj/.env"
+		return testFilterResult(t, demoEnv("tok-123"), proj)
+	})
+	if _, err := execFilter(p, "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	if m := readManifest(t, root, "run-a"); len(m.Credentials) != 0 {
+		t.Fatalf("first manifest credentials = %+v; a blocked key lends none", m.Credentials)
+	}
+	if _, err := execFilter(p, "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	want := filterManifest{
+		Files: []filterManifestFile{
+			{Path: ".env", Outcome: "brokered", Kind: "env"},
+			{Path: "deploy/deploy_key.pem", Outcome: "blocked", Kind: "file"},
+			{Path: "proj/.env", Outcome: "brokered", Kind: "env"},
+		},
+		Credentials: map[string]filterManifestCredential{"company-api": {File: ".env", Key: "COMPANY_API_TOKEN",
+			Host: "api.example.internal:443", Header: "Authorization", Scheme: "Bearer"}},
+	}
+	if m := readManifest(t, root, "run-a"); !reflect.DeepEqual(m, want) {
+		t.Fatalf("manifest = %+v\nwant %+v", m, want)
+	}
+	for rel, want := range map[string]string{"files/.env": "COMPANY_API_TOKEN=tok-123\n", "files/proj/.env": "COMPANY_API_TOKEN=tok-789\n",
+		"files/deploy/deploy_key.pem": testPEM} {
+		if got := readStore(t, root, "run-a", rel); got != want {
+			t.Errorf("%s = %q, want %q", rel, got, want)
+		}
+	}
+	assertOnlyTheStore(t, root)
+}
+
+// The union keeps the rules: a credential a blocked file's rule names is never listed, even when it was listed
+// before the blocked file arrived.
+func TestAMergedStoreNeverListsABlockedFilesCredential(t *testing.T) {
+	spec, err := ga.ParseFilterSpec([]byte(`{
+	  "files": [
+	    {"pattern": "deploy/.env", "outcome": "blocked", "kind": "env", "credentials": {"DEPLOY_TOKEN": "deploy"}},
+	    {"pattern": "**/.env", "outcome": "brokered", "kind": "env", "credentials": {"DEPLOY_TOKEN": "deploy"}}
+	  ],
+	  "credentials": {"deploy": {"host": "deploy.internal:443", "header": "Authorization", "scheme": "Bearer"}}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, files, err := filterStore(spec, testFilterResult(t, ga.FilteredFile{Path: ".env", Outcome: "brokered", Kind: "env",
+		Bytes: []byte("DEPLOY_TOKEN=d\n"), Credentials: map[string]string{"DEPLOY_TOKEN": "deploy"}}))
+	if err != nil || len(m.Credentials) != 1 {
+		t.Fatalf("first store: %+v, %v", m.Credentials, err)
+	}
+	old := &storedFilter{manifest: m, bytes: map[string][]byte{}}
+	for _, f := range files {
+		old.bytes[f.Path] = f.Bytes
+	}
+	got, err := parseFilterResult(spec, testFilterResult(t, ga.FilteredFile{Path: "deploy/.env", Outcome: "blocked", Kind: "env", Bytes: []byte("DEPLOY_TOKEN=d2\n")}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, _, fresh, changed := mergeFilterStore(spec, old, got)
+	if !changed || fresh != 1 || len(merged.Files) != 2 {
+		t.Fatalf("merge: changed=%v fresh=%d files=%+v", changed, fresh, merged.Files)
+	}
+	if len(merged.Credentials) != 0 {
+		t.Fatalf("credentials = %+v; the blocked file's deploy is never listed", merged.Credentials)
+	}
+}
+
+// A rewrite that fails leaves the old store whole and nothing beside it.
+func TestAFailedReFilterLeavesTheStoreAsItWas(t *testing.T) {
+	p, _, _, root, _ := filterPoolSeq(t, func(n int) []byte {
+		if n == 1 {
+			return testFilterResult(t)
+		}
+		under := demoEnv("tok-456")
+		under.Path = ".env/.env" // a file under the stored .env: the new store cannot be written
+		return testFilterResult(t, under)
+	})
+	if _, err := execFilter(p, "run-a"); err != nil {
+		t.Fatal(err)
+	}
+	before := readManifest(t, root, "run-a")
+	if _, err := execFilter(p, "run-a"); ReasonOf(err) != RefuseFilter {
+		t.Fatalf("err = %v, want a %s refusal", err, RefuseFilter)
+	}
+	if m := readManifest(t, root, "run-a"); !reflect.DeepEqual(m, before) {
+		t.Errorf("manifest = %+v after a failed rewrite, want %+v", m, before)
+	}
+	if got := readStore(t, root, "run-a", "files/.env"); got != "COMPANY_API_TOKEN=tok-123\n" {
+		t.Errorf("files/.env = %q after a failed rewrite", got)
+	}
+	assertOnlyTheStore(t, root)
 }
 
 // The guest is not trusted: a result the spec does not account for fails the Exec, and leaves no store.
@@ -391,5 +661,29 @@ func TestRunOverConnAgainstTheAgentFiltersAndTheStoreHoldsTheOriginals(t *testin
 	}
 	if b, _ := os.ReadFile(filepath.Join(work, ".env")); string(b) != "# api\nCOMPANY_API_TOKEN=stand-in\n" {
 		t.Fatalf("the workspace's .env = %q", b)
+	}
+
+	// Again, on the filtered workspace: the agent flags both stand-ins, the host accepts its flags, and the merge
+	// into the first store keeps the originals and has nothing to write.
+	old := &storedFilter{manifest: m, bytes: map[string][]byte{}}
+	for _, f := range files {
+		old.bytes[f.Path] = f.Bytes
+	}
+	host, guest = net.Pipe()
+	go func() { _ = a.ServeConn(guest) }()
+	res, err = runOverConn(context.Background(), host, Command{Kind: ExecKindFilter, Stdin: []byte(testFilterSpec), TimeoutS: 30, CapBytes: OutputCapBytes}, &out, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := parseFilterResult(spec, res.Filtered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || !got[0].StandIn || !got[1].StandIn {
+		t.Fatalf("re-filter result = %+v; want both flagged", got)
+	}
+	if merged, kept, fresh, changed := mergeFilterStore(spec, old, got); changed || fresh != 0 ||
+		!reflect.DeepEqual(merged, m) || string(kept[0].Bytes) != "# api\nCOMPANY_API_TOKEN=tok-123\n" {
+		t.Fatalf("merge: changed=%v fresh=%d manifest=%+v", changed, fresh, merged)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -68,33 +69,28 @@ func (p *pool) filteredDir(key string) (string, error) {
 	return dir, nil
 }
 
-// beginFilter is a filter Exec's start, before anything is acquired: the spec is read, the key's filter lock is
-// taken (so two filter Execs of one run never both read the workspace), and a run whose store already exists is
-// done: its workspace was filtered, the store goes with the workspace, and filtering it again would read the
-// stand-ins and lose the originals. unlock is non-nil whenever err is nil.
-func (p *pool) beginFilter(key string, e Exec) (spec ga.FilterSpec, unlock func(), done bool, err error) {
+// beginFilter is a filter Exec's start, before anything is acquired: the spec is read and the key's filter lock is
+// taken, so two filter Execs of one run never both read the workspace or both write its store. A run whose store
+// exists is filtered again (a workspace reset, a project seeded after the first filter): storeFiltered merges what
+// this filter finds into the store, so a secret that arrived since is taken out too and no stored original is
+// lost. unlock is non-nil whenever err is nil.
+func (p *pool) beginFilter(key string, e Exec) (spec ga.FilterSpec, unlock func(), err error) {
 	if e.Mode != ModePerExec {
-		return spec, nil, false, p.refuse(RefuseFilter, "filter for %q: a filter is per-exec, not %s", key, e.Mode)
+		return spec, nil, p.refuse(RefuseFilter, "filter for %q: a filter is per-exec, not %s", key, e.Mode)
 	}
 	if spec, err = ga.ParseFilterSpec(e.Stdin); err != nil {
-		return spec, nil, false, p.refuse(RefuseFilter, "filter for %q: %v", key, err)
+		return spec, nil, p.refuse(RefuseFilter, "filter for %q: %v", key, err)
 	}
-	dir, err := p.filteredDir(key)
-	if err != nil {
-		return spec, nil, false, p.countRefusal(err)
+	if _, err := p.filteredDir(key); err != nil {
+		return spec, nil, p.countRefusal(err)
 	}
-	unlock = p.filterLocks.lock(key)
-	if _, err := os.Lstat(dir); err == nil {
-		log.Printf("vmpool: filter for %q: the workspace is filtered already (%s); nothing to do", key, dir)
-		return spec, unlock, true, nil
-	} else if !os.IsNotExist(err) {
-		unlock()
-		return spec, nil, false, p.refuse(RefuseFilter, "filter for %q: %v", key, err)
-	}
-	return spec, unlock, false, nil
+	return spec, p.filterLocks.lock(key), nil
 }
 
-// storeFiltered checks a filter's result against its spec and writes the run's store. Any failure fails the Exec.
+// storeFiltered checks a filter's result against its spec and merges it into the run's store (mergeFilterStore):
+// a filter that found nothing new writes nothing, so a first filter that matched nothing leaves no store, and a
+// lost harness marker costs one Exec that changes nothing. Any failure fails the Exec, and leaves the store as it
+// was.
 func (p *pool) storeFiltered(key string, spec ga.FilterSpec, res Result) error {
 	if res.ExitCode != 0 {
 		return p.refuse(RefuseFilter, "filter for %q: the guest ended with %d", key, res.ExitCode)
@@ -102,7 +98,7 @@ func (p *pool) storeFiltered(key string, spec ga.FilterSpec, res Result) error {
 	if res.Filtered == nil {
 		return p.refuse(RefuseFilter, "filter for %q: the guest sent no result (an agent without the filter?)", key)
 	}
-	m, files, err := filterStore(spec, res.Filtered)
+	got, err := parseFilterResult(spec, res.Filtered)
 	if err != nil {
 		return p.refuse(RefuseFilter, "filter for %q: %v", key, err)
 	}
@@ -110,52 +106,165 @@ func (p *pool) storeFiltered(key string, spec ga.FilterSpec, res Result) error {
 	if err != nil {
 		return p.countRefusal(err)
 	}
-	if err := writeFilterStore(dir, m, files); err != nil {
+	old, err := readFilterStore(dir)
+	if err != nil {
+		return p.refuse(RefuseFilter, "filter for %q: read the store: %v", key, err)
+	}
+	m, files, fresh, changed := mergeFilterStore(spec, old, got)
+	if !changed {
+		log.Printf("vmpool: filter for %q: %d file(s) matched, nothing new to take out", key, len(got))
+		return nil
+	}
+	if err := writeFilterStore(dir, m, files, old != nil); err != nil {
 		return p.refuse(RefuseFilter, "filter for %q: write the store: %v", key, err)
 	}
-	log.Printf("vmpool: filter for %q: %d file(s) taken out, %d credential(s) to broker; store %s",
-		key, len(m.Files), len(m.Credentials), dir)
+	log.Printf("vmpool: filter for %q: %d new original(s) taken out; store %s holds %d file(s), %d credential(s) to broker",
+		key, fresh, dir, len(m.Files), len(m.Credentials))
 	return nil
 }
 
-// filterStore is the store a guest's result makes, checked against the spec the host sent: the guest is not
-// trusted, so each path must be a clean workspace-relative path, named once, and taken by the rule the spec
-// itself gives it; an env file's NAMEs must be its rule's. The credentials are the spec's uses of the brokered
-// files' NAMEs, the first file (by path) naming one winning; a credential a blocked file's rule names is never
-// listed, so nothing can lend it.
+// filterStore is the store a guest's result makes for a run with no store yet: parseFilterResult, then
+// mergeFilterStore into nothing.
 func filterStore(spec ga.FilterSpec, raw []byte) (filterManifest, []ga.FilteredFile, error) {
+	got, err := parseFilterResult(spec, raw)
+	if err != nil {
+		return filterManifest{}, nil, err
+	}
+	m, files, _, _ := mergeFilterStore(spec, nil, got)
+	return m, files, nil
+}
+
+// parseFilterResult decodes a guest's result and checks it against the spec the host sent: the guest is not
+// trusted, so each path must be a clean workspace-relative path, named once, and taken by the rule the spec itself
+// gives it; an env file's NAMEs must be its rule's; and its stand-in flag must be what its bytes say (a file is
+// flagged exactly when it holds its own stand-in), so stand-in bytes are never taken for an original and an
+// original is never dropped as a stand-in. The files come back sorted by path.
+func parseFilterResult(spec ga.FilterSpec, raw []byte) ([]ga.FilteredFile, error) {
 	var r ga.FilterResult
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&r); err != nil {
-		return filterManifest{}, nil, fmt.Errorf("undecodable result: %w", err)
+		return nil, fmt.Errorf("undecodable result: %w", err)
 	}
 	sort.Slice(r.Files, func(i, j int) bool { return r.Files[i].Path < r.Files[j].Path })
-	m := filterManifest{Files: []filterManifestFile{}, Credentials: map[string]filterManifestCredential{}}
 	seen := map[string]bool{}
-	blockedCreds := map[string]bool{}
 	for _, f := range r.Files {
 		if !cleanRel(f.Path) || seen[f.Path] {
-			return filterManifest{}, nil, fmt.Errorf("result path %q is not a clean, unique workspace path", clipForLog(f.Path))
+			return nil, fmt.Errorf("result path %q is not a clean, unique workspace path", clipForLog(f.Path))
 		}
 		seen[f.Path] = true
 		rule, ok := spec.Rule(f.Path)
 		if !ok || rule.Outcome != f.Outcome || rule.Kind != f.Kind {
-			return filterManifest{}, nil, fmt.Errorf("result path %q is not taken by the spec as %s/%s", clipForLog(f.Path), clipForLog(f.Outcome), clipForLog(f.Kind))
+			return nil, fmt.Errorf("result path %q is not taken by the spec as %s/%s", clipForLog(f.Path), clipForLog(f.Outcome), clipForLog(f.Kind))
 		}
 		for name, cred := range f.Credentials {
 			if rule.Credentials[name] != cred {
-				return filterManifest{}, nil, fmt.Errorf("result path %q: NAME %q is not its rule's", clipForLog(f.Path), clipForLog(name))
+				return nil, fmt.Errorf("result path %q: NAME %q is not its rule's", clipForLog(f.Path), clipForLog(name))
 			}
 		}
-		if f.Outcome == ga.FilterBlocked {
+		if f.StandIn != ga.HoldsStandIn(rule, f.Bytes) {
+			return nil, fmt.Errorf("result path %q: flagged stand-in %v, but its bytes say otherwise", clipForLog(f.Path), f.StandIn)
+		}
+	}
+	return r.Files, nil
+}
+
+// storedFilter is a run's store as it is on disk: its manifest, and each listed file's original bytes.
+type storedFilter struct {
+	manifest filterManifest
+	bytes    map[string][]byte
+}
+
+// readFilterStore reads the store at dir, or nil when there is none. The store is the pool's own, but a store it
+// cannot read whole (a listed file missing, a path that is not clean) fails the filter rather than being
+// rewritten without it.
+func readFilterStore(dir string) (*storedFilter, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if os.IsNotExist(err) {
+		if _, serr := os.Lstat(dir); os.IsNotExist(serr) {
+			return nil, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	s := &storedFilter{bytes: map[string][]byte{}}
+	if err := json.Unmarshal(b, &s.manifest); err != nil {
+		return nil, fmt.Errorf("manifest.json: %w", err)
+	}
+	if s.manifest.Credentials == nil {
+		s.manifest.Credentials = map[string]filterManifestCredential{}
+	}
+	if s.manifest.Files == nil {
+		s.manifest.Files = []filterManifestFile{}
+	}
+	for _, f := range s.manifest.Files {
+		if !cleanRel(f.Path) || s.bytes[f.Path] != nil {
+			return nil, fmt.Errorf("manifest.json: path %q is not a clean, unique workspace path", clipForLog(f.Path))
+		}
+		orig, err := os.ReadFile(filepath.Join(dir, "files", filepath.FromSlash(f.Path)))
+		if err != nil {
+			return nil, err
+		}
+		if orig == nil {
+			orig = []byte{}
+		}
+		s.bytes[f.Path] = orig
+	}
+	return s, nil
+}
+
+// mergeFilterStore is the store a filter's checked result makes on top of the run's store (old, nil for none):
+//
+//   - a file the guest found holding its stand-in keeps the original stored for its path; with none stored it is
+//     left out (its bytes are a stand-in, never an original);
+//   - any other file's bytes are a new original (a secret seeded or re-seeded since): stored, replacing an older
+//     original of the same path;
+//   - every other file of the old store is kept as it was.
+//
+// Each file then takes the outcome and kind of the spec's rule for its path (the old ones when the spec no longer
+// names it), and a brokered env file the NAMEs its original holds. The credentials are the spec's uses of those
+// NAMEs, the first file (by path) naming one winning; a credential a blocked file's rule names is never listed, so
+// nothing can lend it. fresh counts the new originals; changed says the store must be written (a new original, or
+// a manifest that is not the old one), so a filter that found nothing new writes nothing, and with no store, a
+// filter that kept nothing writes none.
+func mergeFilterStore(spec ga.FilterSpec, old *storedFilter, got []ga.FilteredFile) (m filterManifest, files []ga.FilteredFile, fresh int, changed bool) {
+	byPath := map[string]ga.FilteredFile{}
+	if old != nil {
+		for _, mf := range old.manifest.Files {
+			byPath[mf.Path] = ga.FilteredFile{Path: mf.Path, Outcome: mf.Outcome, Kind: mf.Kind, Bytes: old.bytes[mf.Path]}
+		}
+	}
+	for _, f := range got {
+		if f.StandIn {
+			continue // filtered before: what it keeps, if anything, is the stored original
+		}
+		byPath[f.Path] = ga.FilteredFile{Path: f.Path, Outcome: f.Outcome, Kind: f.Kind, Bytes: f.Bytes}
+		fresh++
+	}
+	files = make([]ga.FilteredFile, 0, len(byPath))
+	for _, f := range byPath {
+		if rule, ok := spec.Rule(f.Path); ok {
+			f.Outcome, f.Kind = rule.Outcome, rule.Kind
+			if f.Outcome == ga.FilterBrokered {
+				_, f.Credentials = ga.StandInFor(rule, f.Bytes)
+			}
+		}
+		files = append(files, f)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+
+	m = filterManifest{Files: []filterManifestFile{}, Credentials: map[string]filterManifestCredential{}}
+	blockedCreds := map[string]bool{}
+	for _, f := range files {
+		if rule, ok := spec.Rule(f.Path); ok && f.Outcome == ga.FilterBlocked {
 			for _, cred := range rule.Credentials {
 				blockedCreds[cred] = true
 			}
 		}
 		m.Files = append(m.Files, filterManifestFile{Path: f.Path, Outcome: f.Outcome, Kind: f.Kind})
 	}
-	for _, f := range r.Files {
+	for _, f := range files {
 		if f.Outcome != ga.FilterBrokered {
 			continue
 		}
@@ -173,7 +282,12 @@ func filterStore(spec ga.FilterSpec, raw []byte) (filterManifest, []ga.FilteredF
 			m.Credentials[cred] = filterManifestCredential{File: f.Path, Key: name, Host: use.Host, Header: use.Header, Scheme: use.Scheme}
 		}
 	}
-	return m, r.Files, nil
+	if old == nil {
+		changed = len(files) > 0
+	} else {
+		changed = fresh > 0 || !reflect.DeepEqual(m, old.manifest)
+	}
+	return m, files, fresh, changed
 }
 
 // cleanRel reports whether rel is a clean, slash-separated path inside the workspace: no leading slash, no `..`,
@@ -184,8 +298,11 @@ func cleanRel(rel string) bool {
 }
 
 // writeFilterStore writes the store into a hidden directory beside dir, every file fsynced, and renames it into
-// place: a reader (egress, #281) finds a whole store or none. A failure removes what it wrote.
-func writeFilterStore(dir string, m filterManifest, files []ga.FilteredFile) (err error) {
+// place; with replace (a store is there already), it exchanges the two in one rename (exchangeDirs) and removes
+// the old one. So a reader (egress, #281) finds a whole store, old or new, and a crash leaves either the old store
+// or the new one in place, never a half one (what it leaves under the hidden name, the startup sweep removes). A
+// failure removes what it wrote.
+func writeFilterStore(dir string, m filterManifest, files []ga.FilteredFile, replace bool) (err error) {
 	root := filepath.Dir(dir)
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
@@ -221,10 +338,23 @@ func writeFilterStore(dir string, m filterManifest, files []ga.FilteredFile) (er
 	if err := writeSynced(filepath.Join(tmp, "manifest.json"), append(b, '\n')); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, dir); err != nil {
+	if !replace {
+		if err := os.Rename(tmp, dir); err != nil {
+			return err
+		}
+		return syncPath(root)
+	}
+	if err := exchangeDirs(tmp, dir); err != nil {
 		return err
 	}
-	return syncPath(root)
+	// tmp now holds the old store: the new one is in place whatever happens to it.
+	if err := syncPath(root); err != nil {
+		return err
+	}
+	if rerr := os.RemoveAll(tmp); rerr != nil {
+		log.Printf("vmpool: filter: remove the replaced store %s: %v; the startup sweep removes it", tmp, rerr)
+	}
+	return nil
 }
 
 // writeSynced creates path (it must not exist) at 0600 with b, and fsyncs it.
