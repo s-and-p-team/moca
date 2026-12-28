@@ -59,6 +59,11 @@ type Exec struct {
 	// cannot carry it (no egress) refuses the Exec. A lease ignores it, as it does the scope: one VM serves
 	// many Execs, and its processes outlive each.
 	Grant []Grant
+	// Drop is the call's drop (aiac-intent #283): workspace-relative globs of the paths the guest removes, as
+	// root, before anything else in a per-exec command (the authority sets it on the first Exec after a task
+	// change). It is a root write on the workspace, so the pool never vouches the normalised mark for it, and
+	// it does not set the mark after it. A lease ignores it, as it does the scope.
+	Drop []string
 }
 
 // ExecKind is an Exec's kind, in the guest protocol's spelling (guestagent.RequestKind*).
@@ -650,12 +655,15 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	}
 	// The workspace's normalised mark (aiac-intent #276): read for a scoped command, and cleared for every Exec
 	// before it runs, under the per-run gate, so no other Exec can change the workspace between the read and
-	// this command. Only a scoped command that ends sets it again, below.
+	// this command. Only a scoped command that ends sets it again, below. A drop (aiac-intent #283) is a root write
+	// on the workspace before the command: its Exec is never vouched, so its guest runs the ownership pass, and it
+	// never sets the mark, so the next scoped command runs the pass too.
 	scoped := e.Kind == ExecKindCommand && (len(e.Hide) > 0 || len(e.Read) > 0 || len(e.Write) > 0)
+	drops := e.Kind == ExecKindCommand && len(e.Drop) > 0
 	vouched := false
 	if p.serialize {
 		p.mu.Lock()
-		vouched = scoped && rp.normalised
+		vouched = scoped && !drops && rp.normalised
 		rp.normalised = false
 		p.mu.Unlock()
 	}
@@ -723,6 +731,8 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 		Write:     e.Write,
 		// The pool's word that the guest may skip the ownership pass (aiac-intent #276).
 		WorkspaceNormalised: vouched,
+		// What the guest removes first (aiac-intent #283); a command's only: a process kind carries none.
+		Drop: commandDrop(e),
 	}, out)
 	if e.Kind == ExecKindFilter {
 		// Under the gate and while the Exec is in flight, so no sweep or Release removes the run's workspace
@@ -735,7 +745,7 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 	if phaseLog != nil && len(res.ScopeUs) > 0 {
 		logScopePhases(key, vouched, res.ScopeUs)
 	}
-	if scoped && p.serialize && runErr == nil && !res.Aborted && !res.TeardownFailed {
+	if scoped && !drops && p.serialize && runErr == nil && !res.Aborted && !res.TeardownFailed {
 		p.mu.Lock()
 		rp.normalised = true // this command's guest normalised the workspace, and it ended
 		p.mu.Unlock()
@@ -1285,4 +1295,12 @@ func (p *pool) Close() error {
 	// another route, collectable only by the NEXT process's startup sweep.
 	p.reaper.close()
 	return firstErr
+}
+
+// commandDrop is e's drop for the guest: a command's (aiac-intent #283), nil for a process kind.
+func commandDrop(e Exec) []string {
+	if e.Kind != ExecKindCommand || len(e.Drop) == 0 {
+		return nil
+	}
+	return e.Drop
 }

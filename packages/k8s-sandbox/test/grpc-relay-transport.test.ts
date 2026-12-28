@@ -419,4 +419,16 @@ describe('GrpcRelayTransport scope (aiac-intent #248)', () => {
     // It survives the wire: what the relay decodes is what the harness lent.
     expect(Exec.decode(Exec.encode(execs[0]!).finish()).grant).toEqual(grant);
   });
+
+  it("puts the new task's drop on the Exec (aiac-intent #283), and none when there is none", async () => {
+    const { client, execs } = captureExecs();
+    const t = GrpcRelayTransport('sbx-1', client);
+    const drop = ['customers/acme/**', 'customers/globex/**'];
+    await t.exec('ls', { drop });
+    await t.exec('ls', { drop: [] });
+    await t.exec('ls');
+    expect(execs.map((e) => e?.drop)).toEqual([drop, [], []]);
+    // It survives the wire as field 16.
+    expect(Exec.decode(Exec.encode(execs[0]!).finish()).drop).toEqual(drop);
+  });
 });

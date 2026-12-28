@@ -110,6 +110,34 @@ export type ScopeFor = (command: string) => CallOpts | undefined;
 /** The scope of the file operation now running: the latest an allowed write or edit got (#249). */
 export type FileScope = () => ExecScopeOpts | undefined;
 
+/**
+ * The drop of the session's new task (aiac-intent #283), waiting for an Exec: `take` hands it to one Exec, once
+ * (undefined: nothing waits), and that Exec's `giveBack` puts it back when the Exec failed, so the next Exec carries
+ * it again (a drop is idempotent). A drop given back after the task changed again is not restored.
+ */
+export interface DropBox {
+  take(): { drop: string[]; giveBack(): void } | undefined;
+}
+
+/**
+ * `exec`, with the first command after the session's task changed carrying that task's drop (aiac-intent #283):
+ * whichever tool's Exec comes first, a bash call's or a file operation's. An Exec that fails (it throws: the
+ * transport, or the sandbox refusing it, as after a drop that failed) gives the drop back for the next one.
+ */
+export function droppingExec(exec: ExecInPod, drops?: DropBox): ExecInPod {
+  if (!drops) return exec;
+  return async (command, opts) => {
+    const taken = drops.take();
+    if (!taken) return exec(command, opts);
+    try {
+      return await exec(command, { ...opts, drop: taken.drop });
+    } catch (error) {
+      taken.giveBack();
+      throw error;
+    }
+  };
+}
+
 /** `exec`, with every command carrying the scope `fileScope` names when it runs (#249). */
 export function scopedExec(exec: ExecInPod, fileScope?: FileScope): ExecInPod {
   if (!fileScope) return exec;

@@ -9,9 +9,12 @@ import {
   sendTurn,
   sentryExtension,
   SENTRY_TOOLS,
+  TaskDrops,
+  taskDropsFor,
   UNDECIDED,
   type SentrySettings,
 } from '../src/sentry-extension';
+import { k8sSandboxExtension, type SandboxTransport } from '@moca/k8s-sandbox';
 
 // The policy service, faked at its HTTP boundary: each request is recorded and answered by `reply`.
 type Seen = { method?: string; url?: string; auth?: string; body: unknown };
@@ -496,6 +499,180 @@ describe('lend: the grant of an allowed call (aiac-intent #281)', () => {
     await handler!({ toolName: 'write', input: { path: 'a', content: 'x' } }, ctx);
     expect(scopes.file()).toBeUndefined();
     expect(scopes.take('a')).toBeUndefined();
+  });
+});
+
+describe('drop: per task (aiac-intent #283)', () => {
+  const call = { sessionId: 's', tool: 'bash', input: {}, cwd: '/w' };
+  const acme = ['customers/acme/**'];
+
+  /** A policy service that answers each decide with the next body of `bodies` (the last one after that). */
+  function sequence(bodies: unknown[]): Reply {
+    let i = 0;
+    return (_seen, res) => {
+      const body = bodies[Math.min(i++, bodies.length - 1)];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+  }
+
+  it("reads task_id and drop into an allow's decision", async () => {
+    const service = await fakeService(
+      json(200, { decision: 'allow', reason: 'ok', task_id: 2, drop: acme }),
+    );
+    expect(await askSentry(settings(service.url), call)).toEqual({ taskId: 2, drop: acme });
+    const empty = await fakeService(
+      json(200, { decision: 'allow', reason: 'ok', task_id: 2, drop: [] }),
+    );
+    expect(await askSentry(settings(empty.url), call)).toEqual({ taskId: 2 });
+  });
+
+  it('refuses an allow whose task_id or drop is malformed (fails closed)', async () => {
+    for (const bad of [
+      { task_id: '2' },
+      { task_id: 1.5 },
+      { task_id: 2, drop: 'customers/acme/**' },
+      { task_id: 2, drop: [''] },
+      { task_id: 2, drop: [1] },
+    ]) {
+      const service = await fakeService(json(200, { decision: 'allow', reason: 'ok', ...bad }));
+      expect(await askSentry(settings(service.url), call)).toEqual({
+        block: true,
+        reason: UNDECIDED,
+      });
+    }
+  });
+
+  /**
+   * Sentry, the board and the sandbox's tools together: each call goes through Sentry's hook and then runs its
+   * tool, whose Execs a recording transport keeps with the drop each carried.
+   */
+  async function session(bodies: unknown[], drops = new TaskDrops()) {
+    const service = await fakeService(sequence(bodies));
+    const scopes = new ScopeBoard();
+    const hook = register(
+      sentryExtension({ cwd: '/workspace', settings: settings(service.url), scopes, drops }),
+    )!;
+    const execs: Array<{ command: string; drop: string[] | undefined }> = [];
+    const transport: SandboxTransport = {
+      exec: async (command, opts) => {
+        execs.push({ command, drop: opts?.drop });
+        return { stdout: Buffer.from(''), exitCode: 0, truncated: false };
+      },
+      close: async () => {},
+      fastTier: 'per-call-exec',
+    };
+    const tools: Array<{ name: string; execute: (...a: unknown[]) => Promise<unknown> }> = [];
+    const pi = { registerTool: (t: never) => tools.push(t), on: () => {} };
+    (
+      k8sSandboxExtension({
+        podCwd: '/workspace',
+        transport,
+        scopeFor: scopes.take,
+        fileScope: scopes.file,
+        drops,
+      }) as (pi: unknown) => void
+    )(pi);
+    const run = async (toolName: string, input: Record<string, unknown>) => {
+      const decision = await hook({ toolName, input }, ctx);
+      if (decision && typeof decision === 'object' && 'block' in decision) return execs.length;
+      await tools
+        .find((t) => t.name === toolName)!
+        .execute('call', input)
+        .catch(() => {});
+      return execs.length;
+    };
+    return { run, execs, drops };
+  }
+
+  const allow = (task_id: number, drop?: string[]) => ({
+    decision: 'allow',
+    reason: 'ok',
+    task_id,
+    ...(drop ? { drop } : {}),
+  });
+
+  it("puts the drop on the first Exec of a new task, and on none of that task's later Execs", async () => {
+    const s = await session([allow(1), allow(1), allow(2, acme), allow(2, acme), allow(2, acme)]);
+    await s.run('bash', { command: 'ls customers' }); // task 1, nothing to drop
+    await s.run('bash', { command: 'ls customers' });
+    const before = s.execs.length;
+    await s.run('bash', { command: 'python tools/check_export.py globex' }); // task 2's first call
+    await s.run('bash', { command: 'python tools/check_export.py northwind-bank' });
+    await s.run('bash', { command: 'ls customers' });
+    expect(s.execs.slice(0, before).every((e) => e.drop === undefined)).toBe(true);
+    expect(s.execs.slice(before).map((e) => e.drop)).toEqual([acme, undefined, undefined]);
+  });
+
+  it("carries the drop on a file tool's Exec when it is the new task's first", async () => {
+    const s = await session([allow(1), allow(2, acme), allow(2, acme)]);
+    await s.run('bash', { command: 'ls' });
+    const before = s.execs.length;
+    await s.run('write', { path: '/workspace/report.md', content: 'globex\n' });
+    const afterWrite = s.execs.length;
+    await s.run('bash', { command: 'ls' });
+    expect(afterWrite).toBeGreaterThan(before);
+    // The write's first Exec carries it, and nothing after.
+    expect(s.execs.slice(before).map((e) => e.drop)).toEqual([
+      acme,
+      ...Array(s.execs.length - before - 1).fill(undefined),
+    ]);
+  });
+
+  it('carries the drop on an unscoped read, the same', async () => {
+    const s = await session([allow(2, acme), allow(2, acme)]);
+    await s.run('read', { path: '/workspace/README.md' });
+    await s.run('bash', { command: 'ls' });
+    expect(s.execs[0]?.drop).toEqual(acme);
+    expect(s.execs.slice(1).every((e) => e.drop === undefined)).toBe(true);
+  });
+
+  it('does not count a refused call as the change: the next allowed call of the task drops', async () => {
+    const s = await session([
+      { decision: 'deny', reason: 'not this customer', task_id: 2 },
+      allow(2, acme),
+      allow(2, acme),
+    ]);
+    expect(await s.run('bash', { command: 'cat customers/acme/export.csv' })).toBe(0);
+    await s.run('bash', { command: 'ls' });
+    await s.run('bash', { command: 'ls' });
+    expect(s.execs.map((e) => e.drop)).toEqual([acme, undefined]);
+  });
+
+  it('drops again at each later task change, and not for a task that drops nothing', async () => {
+    const globex = ['customers/globex/**', 'customers/northwind-bank/**'];
+    const s = await session([allow(2, acme), allow(3, globex), allow(4), allow(4)]);
+    for (let i = 0; i < 4; i++) await s.run('bash', { command: 'ls' });
+    expect(s.execs.map((e) => e.drop)).toEqual([acme, globex, undefined, undefined]);
+  });
+
+  it('gives a drop back when its Exec failed, so the next Exec carries it', async () => {
+    const drops = new TaskDrops();
+    drops.decided(2, acme);
+    const taken = drops.take()!;
+    expect(drops.take()).toBeUndefined();
+    taken.giveBack();
+    expect(drops.take()?.drop).toEqual(acme);
+    // Not after the task changed again: the newer task's (empty) drop stands.
+    drops.decided(3, ['customers/globex/**']);
+    const t3 = drops.take()!;
+    drops.decided(4, undefined);
+    t3.giveBack();
+    expect(drops.take()).toBeUndefined();
+  });
+
+  it("keeps the session's task across its turns, and forgets it on a workspace reset", () => {
+    const first = taskDropsFor('sess-283');
+    first.decided(2, acme);
+    first.take();
+    const next = taskDropsFor('sess-283'); // the next turn of the session
+    expect(next).toBe(first);
+    next.decided(2, acme);
+    expect(next.take()).toBeUndefined(); // same task: no drop
+    next.forget();
+    next.decided(2, acme);
+    expect(next.take()?.drop).toEqual(acme);
+    expect(taskDropsFor('another-session')).not.toBe(first);
   });
 });
 

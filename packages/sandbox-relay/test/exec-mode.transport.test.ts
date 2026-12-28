@@ -179,6 +179,27 @@ describe("an Exec's grant (aiac-intent #281)", () => {
   });
 });
 
+describe("an Exec's drop (aiac-intent #283)", () => {
+  const drop = ['customers/acme/**'];
+
+  it('passes on the harness path unchanged', async () => {
+    const r = await relay({ MOCA_RELAY_EXEC_TOKEN: HARNESS });
+    const w = await worker(r.attach, 'sbx_default');
+    const res = await exec(r.exec, { token: HARNESS, reqId: 901, wsk: 'run-1', fields: { drop } })
+      .done;
+    expect(res.code).toBe(status.OK);
+    expect(w.execs.map((e) => e.drop)).toEqual([drop]);
+  });
+
+  it('is cleared on the sandbox path, where no authority set it', async () => {
+    const r = await relay();
+    const w = await worker(r.attach, 'sbx_default');
+    const res = await exec(r.exec, { token: token(), reqId: 1, fields: { drop } }).done;
+    expect(res.code).toBe(status.OK);
+    expect(w.execs.map((e) => e.drop)).toEqual([[]]);
+  });
+});
+
 describe('lease events reach the caller (lease-mode §4)', () => {
   it('lease event reaches the sandbox caller with its own req_id', async () => {
     const r = await relay();

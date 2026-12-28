@@ -48,6 +48,7 @@ import {
   scopedTier,
   sendAnswer,
   sentryExtension,
+  taskDropsFor,
 } from './sentry-extension.js';
 import { filterWorkspace } from './sentry-filter.js';
 import {
@@ -1667,6 +1668,10 @@ async function executeTurnCore(
   const capacity = createCapacityLatch();
   // The scopes Sentry gives this turn's bash calls, from its hook to the sandbox's Exec (#248).
   const scopes = new ScopeBoard();
+  // The session's task as Sentry names it, kept across its turns, and the drop a new task's first Exec carries
+  // (aiac-intent #283). A reset workspace has its data back, so the task is forgotten and the next call drops again.
+  const drops = taskDropsFor(sessionManager.getSessionId());
+  if (workspace.resetNote) drops.forget();
   // Sentry's ask of this turn, from its hook to the result (#262).
   const sentryGate = new SentryGateCapture();
   const extensionFactories = [
@@ -1679,6 +1684,7 @@ async function executeTurnCore(
             capacity,
             scopeFor: scopes.take,
             fileScope: scopes.file,
+            drops,
           }),
         ]
       : []),
@@ -1722,6 +1728,7 @@ async function executeTurnCore(
     sentryExtension({
       cwd: sandbox ? sandbox.podCwd : cwd,
       scopes,
+      drops,
       scoped: scopedTier(sandbox?.tier),
       // Only with Sentry on: off, the stack is exactly as before.
       ...(readSentrySettings()

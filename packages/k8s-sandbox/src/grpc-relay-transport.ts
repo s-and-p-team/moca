@@ -115,6 +115,8 @@ export function GrpcRelayTransport(
                 })),
               }
             : {}),
+          // The call's drop (aiac-intent #283), on the first Exec after a task change; absent otherwise.
+          ...(execOpts.drop && execOpts.drop.length > 0 ? { drop: [...execOpts.drop] } : {}),
         }),
       });
 

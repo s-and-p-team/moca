@@ -81,6 +81,13 @@ export type ExecInPod = (
      * the relay transport carries it, and only the microVM tier serves it.
      */
     kind?: 'filter';
+    /**
+     * The command's drop, from the same authority (aiac-intent #283): workspace-relative globs of the paths the
+     * sandbox removes, as root, before anything else in this Exec (the first Exec after the session's task
+     * changed). Absent or empty: nothing is removed. Only the relay transport carries it, and only the microVM
+     * tier honours it.
+     */
+    drop?: string[];
   },
 ) => Promise<ExecResult>;
 
