@@ -135,6 +135,10 @@ type Spec struct {
 	// one host, path prefix and set of methods. vmpool.Runner sets it on the VM's egress registration for a
 	// per-exec command; BashRunner (the container tier) ignores it.
 	Grant []Grant
+	// Drop is Exec.drop (aiac-intent #283): workspace-relative globs of the paths the guest removes, as root,
+	// before anything else in the Exec. vmpool.Runner forwards it for a per-exec command; BashRunner (the
+	// container tier) ignores it.
+	Drop []string
 }
 
 // Grant mirrors pb.Grant: a credential's name, the host[:port] it is lent for, the path prefix it covers and

@@ -68,6 +68,9 @@ type Command struct {
 	// Read and Write are the scope's read-only and writable paths (aiac-intent #249), forwarded with Hide.
 	Read  []string
 	Write []string
+	// Drop is forwarded to the guest's Request (aiac-intent #283): the paths a per-exec command's guest removes,
+	// as root, before anything else.
+	Drop []string
 	// Kind, Process and MaxProcesses are forwarded to the guest's Request (plan 5).
 	// MaxProcesses is Config.LeaseMaxProcesses, set on process_start only.
 	Kind         ExecKind

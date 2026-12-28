@@ -127,6 +127,15 @@ func Fingerprint(e *pb.Exec) [32]byte {
 			}
 		}
 	}
+	if drop := e.GetDrop(); len(drop) > 0 {
+		// The call's drop (aiac-intent #283), after the grant and tagged, so an Exec without one encodes as before
+		// and a redelivery that removes something else is a different Exec.
+		putStr("drop")
+		putLen(uint64(len(drop)))
+		for _, d := range drop {
+			putStr(d)
+		}
+	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out

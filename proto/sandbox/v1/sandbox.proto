@@ -127,6 +127,14 @@ message Exec {
   // means nothing is lent. The microVM tier honours it for a per-exec command; a lease and the container tier
   // ignore it, and the relay clears it on the sandbox path, where no authority set it.
   repeated Grant grant       = 15;
+
+  // The call's drop (Sentry on Moca, aiac-intent #283), ADDITIVE. Workspace-relative globs (the scope's glob rules)
+  // of the paths the session's new task may not have: the authority sets it on the first Exec after a task change.
+  // The guest, as root, removes every workspace path that matches (never following a symlink; a folder with all
+  // it holds) before anything else in the Exec, and a drop that fails fails the Exec before the command runs.
+  // Absent (or empty) means nothing is removed. The microVM tier honours it for a per-exec command; a lease and
+  // the container tier ignore it, and the relay clears it on the sandbox path, where no authority set it.
+  repeated string drop       = 16;
 }
 
 // One brokered credential lent to one call (aiac-intent #281). host is host[:port] (port 443 when absent);

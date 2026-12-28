@@ -700,11 +700,13 @@ export function makeSandboxCaller(relay: Relay, opts: SandboxCallerOpts) {
         // mode fields are only ever the token's. A kind that carries no command has any the
         // caller sent cleared: the guest ignores it, and nothing need carry it on. The grant is
         // cleared (aiac-intent #281): it lends a brokered credential, and only the harness, which
-        // carries the decision of the call's authority, may set it; a sandbox client is no authority.
+        // carries the decision of the call's authority, may set it; a sandbox client is no authority. The drop
+        // (aiac-intent #283) is cleared for the same reason: it is a root write the authority asks for.
         {
           ...e,
           reqId: wid,
           grant: [],
+          drop: [],
           ...(kindCarriesNoCommand(kind) ? { command: '' } : {}),
           ...claimsToExecMode(claims),
         },

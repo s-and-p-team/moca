@@ -440,6 +440,15 @@ export interface Exec {
    * ignore it, and the relay clears it on the sandbox path, where no authority set it.
    */
   grant: Grant[];
+  /**
+   * The call's drop (Sentry on Moca, aiac-intent #283), ADDITIVE. Workspace-relative globs (the scope's glob rules)
+   * of the paths the session's new task may not have: the authority sets it on the first Exec after a task change.
+   * The guest, as root, removes every workspace path that matches (never following a symlink; a folder with all
+   * it holds) before anything else in the Exec, and a drop that fails fails the Exec before the command runs.
+   * Absent (or empty) means nothing is removed. The microVM tier honours it for a per-exec command; a lease and
+   * the container tier ignore it, and the relay clears it on the sandbox path, where no authority set it.
+   */
+  drop: string[];
 }
 
 /**
@@ -1359,6 +1368,7 @@ function createBaseExec(): Exec {
     cacheDropAfterS: 0,
     scope: undefined,
     grant: [],
+    drop: [],
   };
 }
 
@@ -1408,6 +1418,9 @@ export const Exec: MessageFns<Exec> = {
     }
     for (const v of message.grant) {
       Grant.encode(v!, writer.uint32(122).fork()).join();
+    }
+    for (const v of message.drop) {
+      writer.uint32(130).string(v!);
     }
     return writer;
   },
@@ -1539,6 +1552,14 @@ export const Exec: MessageFns<Exec> = {
           message.grant.push(Grant.decode(reader, reader.uint32()));
           continue;
         }
+        case 16: {
+          if (tag !== 130) {
+            break;
+          }
+
+          message.drop.push(reader.string());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1565,6 +1586,7 @@ export const Exec: MessageFns<Exec> = {
       cacheDropAfterS: isSet(object.cacheDropAfterS) ? globalThis.Number(object.cacheDropAfterS) : 0,
       scope: isSet(object.scope) ? ExecScope.fromJSON(object.scope) : undefined,
       grant: globalThis.Array.isArray(object?.grant) ? object.grant.map((e: any) => Grant.fromJSON(e)) : [],
+      drop: globalThis.Array.isArray(object?.drop) ? object.drop.map((e: any) => globalThis.String(e)) : [],
     };
   },
 
@@ -1615,6 +1637,9 @@ export const Exec: MessageFns<Exec> = {
     if (message.grant?.length) {
       obj.grant = message.grant.map((e) => Grant.toJSON(e));
     }
+    if (message.drop?.length) {
+      obj.drop = message.drop;
+    }
     return obj;
   },
 
@@ -1642,6 +1667,7 @@ export const Exec: MessageFns<Exec> = {
       ? ExecScope.fromPartial(object.scope)
       : undefined;
     message.grant = object.grant?.map((e) => Grant.fromPartial(e)) || [];
+    message.drop = object.drop?.map((e) => e) || [];
     return message;
   },
 };

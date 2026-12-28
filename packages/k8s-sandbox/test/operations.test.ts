@@ -8,6 +8,7 @@ import {
   createPodEditOps,
   createPodBashOps,
   scopedExec,
+  droppingExec,
   createPodLsOps,
   createPodFindOps,
 } from '../src/operations.js';
@@ -419,5 +420,71 @@ describe('file ops scope (aiac-intent #249)', () => {
   it('is exec itself without a scope source, as before', () => {
     const fn: ExecInPod = async () => ({ stdout: Buffer.from(''), exitCode: 0, truncated: false });
     expect(scopedExec(fn)).toBe(fn);
+  });
+});
+
+describe('the drop of a new task (aiac-intent #283)', () => {
+  const reply = { stdout: Buffer.from(''), exitCode: 0, truncated: false };
+  /** A one-slot box, as the harness's TaskDrops: take once; giveBack refills an empty slot. */
+  const box = (drop?: string[]) => {
+    let pending = drop;
+    return {
+      take: () => {
+        const d = pending;
+        if (!d) return undefined;
+        pending = undefined;
+        return { drop: d, giveBack: () => void (pending ??= d) };
+      },
+    };
+  };
+
+  it("puts the waiting drop on the next Exec only, beside the command's own opts", async () => {
+    const seen: unknown[] = [];
+    const exec = droppingExec(
+      async (_command, opts) => (seen.push(opts), reply),
+      box(['customers/acme/**']),
+    );
+    // timing: a value passed through to the fake exec, never armed by anything.
+    await exec('ls', { timeout: 3600, scope: { hide: ['x'] } });
+    await exec('ls');
+    expect(seen).toEqual([
+      { timeout: 3600, scope: { hide: ['x'] }, drop: ['customers/acme/**'] },
+      undefined,
+    ]);
+  });
+
+  it('gives the drop back when its Exec fails, so the next Exec carries it', async () => {
+    const seen: unknown[] = [];
+    let fail = true;
+    const exec = droppingExec(
+      async (_command, opts) => {
+        seen.push(opts?.drop);
+        if (fail) throw new Error('guest-agent: drop: remove customers/acme: EBUSY');
+        return reply;
+      },
+      box(['customers/acme/**']),
+    );
+    await expect(exec('ls')).rejects.toThrow(/drop/);
+    fail = false;
+    await exec('ls');
+    await exec('ls');
+    expect(seen).toEqual([['customers/acme/**'], ['customers/acme/**'], undefined]);
+  });
+
+  it('is exec itself without a box, as before', () => {
+    const fn: ExecInPod = async () => reply;
+    expect(droppingExec(fn)).toBe(fn);
+  });
+
+  it('composes with a scoped exec: a write carries both its scope and the drop', async () => {
+    const seen: unknown[] = [];
+    const exec = scopedExec(
+      droppingExec(async (_command, opts) => (seen.push(opts), reply), box(['customers/acme/**'])),
+      () => ({ hide: [], write: ['report.md'] }),
+    );
+    await exec('base64 -d > /ws/report.md', {});
+    expect(seen).toEqual([
+      { scope: { hide: [], write: ['report.md'] }, drop: ['customers/acme/**'] },
+    ]);
   });
 });

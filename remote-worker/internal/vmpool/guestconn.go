@@ -207,6 +207,7 @@ func guestRequest(c Command, capBytes int64, now time.Time) ga.Request {
 		Read:                c.Read,
 		Write:               c.Write,
 		WorkspaceNormalised: c.WorkspaceNormalised,
+		Drop:                c.Drop,
 		// Always: an agent that knows it answers an error with an End carrying the Exec's
 		// figures (#1117); an older one ignores the key and sends KindError, read above.
 		ErrorEnd: true,

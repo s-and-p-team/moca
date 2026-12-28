@@ -358,6 +358,11 @@ func (a *Agent) ServeConn(rw io.ReadWriteCloser) error {
 		// request arrives: that relies on the host serialising Execs per VM, and on a
 		// VM's mode being fixed for its life.
 		err = errors.New("guest-agent: this agent serves lease requests only")
+	} else if err = a.dropPaths(req.Drop); err != nil {
+		// The call's drop (aiac-intent #283), first of all: what the session's new task may not have is removed, as
+		// root, before the store a dead VM left comes back and before the command's view is built (drop.go). A drop
+		// that fails runs no command.
+		err = fmt.Errorf("guest-agent: drop: %w", err)
 	} else if err = a.restoreLeftScope(); err != nil {
 		// A store a VM left when it died in a scoped command: its paths come back before any command, scoped or
 		// not, so turning the scope off never leaves them hidden (scope_linux.go). One lstat when there is none.

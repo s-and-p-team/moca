@@ -102,7 +102,7 @@ export type CallScope = { scope?: Scope; grant?: Grant[] };
 type Decision =
   | { block: true; reason: string }
   | { ask: { askId: string; reason: string } }
-  | { scope?: Scope; grant?: Grant[] };
+  | { scope?: Scope; grant?: Grant[]; taskId?: number; drop?: string[] };
 
 /** What the agent reads in the blocked call's result when Sentry asked the user. */
 export const ASKED_NOTE =
@@ -144,6 +144,74 @@ export class ScopeBoard {
     if (queue && queue.length === 0) this.byCommand.delete(command);
     return scope;
   };
+}
+
+/**
+ * The session's task as Sentry's decisions name it (`task_id`, contract C5, aiac-intent #283), and the drop the
+ * first Exec of a new task carries: the globs of the customer folders that task may not have. The first allowed
+ * call whose task this session has not seen sets the drop aside (`decided`), and the first Exec of any tool Sentry
+ * decides takes it (`take`, the sandbox's DropBox), once. A drop the Exec failed with comes back for the next
+ * Exec, unless the task has changed again since.
+ *
+ * Kept per session across its turns (`taskDropsFor`), in this process: a session that moves to another replica,
+ * or one this process forgot, sees its task as new once more, and its next call drops again, which is harmless,
+ * as the drop names only what the task may not have.
+ */
+export class TaskDrops {
+  private lastTaskId: number | undefined;
+  private pending: string[] | undefined;
+  /** Bumped at each task change, so a drop given back after another change is not restored. */
+  private generation = 0;
+
+  /** An allowed call's task and drop. A task the session has not seen replaces any drop still waiting. */
+  decided(taskId: number | undefined, drop: string[] | undefined): void {
+    if (taskId === undefined || taskId === this.lastTaskId) return;
+    this.lastTaskId = taskId;
+    this.generation++;
+    this.pending = drop && drop.length > 0 ? [...drop] : undefined;
+  }
+
+  /** The waiting drop, for one Exec; undefined when none waits. Bound, so it can be passed on. */
+  take = (): { drop: string[]; giveBack(): void } | undefined => {
+    const drop = this.pending;
+    if (!drop) return undefined;
+    this.pending = undefined;
+    const generation = this.generation;
+    return {
+      drop,
+      giveBack: () => {
+        if (this.generation === generation && this.pending === undefined) this.pending = drop;
+      },
+    };
+  };
+
+  /** Forget the task: the session's workspace was reset, so the next allowed call drops again. */
+  forget(): void {
+    this.lastTaskId = undefined;
+    this.pending = undefined;
+    this.generation++;
+  }
+}
+
+/** How many sessions' tasks this process keeps; the oldest goes first (it would only drop again). */
+const MAX_SESSION_TASKS = 10_000;
+const sessionTasks = new Map<string, TaskDrops>();
+
+/** The session's TaskDrops, kept across its turns in this process. */
+export function taskDropsFor(sessionId: string): TaskDrops {
+  let drops = sessionTasks.get(sessionId);
+  if (drops) {
+    // Most recently used last, so the oldest is the first evicted.
+    sessionTasks.delete(sessionId);
+  } else {
+    drops = new TaskDrops();
+    if (sessionTasks.size >= MAX_SESSION_TASKS) {
+      const oldest = sessionTasks.keys().next().value;
+      if (oldest !== undefined) sessionTasks.delete(oldest);
+    }
+  }
+  sessionTasks.set(sessionId, drops);
+  return drops;
 }
 
 /** Patterns: an array of non-empty strings. */
@@ -197,6 +265,18 @@ function readLend(value: unknown): Grant[] | undefined | null {
   return out;
 }
 
+/** A body's `task_id` (contract C5): undefined when absent, null when it is there but not an integer. */
+function readTaskId(value: unknown): number | undefined | null {
+  if (value === undefined) return undefined;
+  return Number.isSafeInteger(value) ? (value as number) : null;
+}
+
+/** A body's `drop` (contract C5): undefined when absent, null when it is there but not a list of globs. */
+function readDrop(value: unknown): string[] | undefined | null {
+  if (value === undefined) return undefined;
+  return isPatterns(value) ? [...value] : null;
+}
+
 /** Whether a scope asks anything of the sandbox. */
 function hasScope(scope: Scope): boolean {
   return scope.hide.length > 0 || (scope.read?.length ?? 0) > 0 || (scope.write?.length ?? 0) > 0;
@@ -244,6 +324,8 @@ export async function askSentry(
       reason?: unknown;
       scope?: unknown;
       lend?: unknown;
+      task_id?: unknown;
+      drop?: unknown;
       ask_id?: unknown;
     };
     if (body.decision === 'allow') {
@@ -257,9 +339,17 @@ export async function askSentry(
         console.error(`[sentry] ${call.tool}: a malformed lend; refused`);
         return { block: true, reason: UNDECIDED };
       }
+      const taskId = readTaskId(body.task_id);
+      const drop = readDrop(body.drop);
+      if (taskId === null || drop === null) {
+        console.error(`[sentry] ${call.tool}: a malformed task_id or drop; refused`);
+        return { block: true, reason: UNDECIDED };
+      }
       return {
         ...(scope && hasScope(scope) ? { scope } : {}),
         ...(grant && grant.length > 0 ? { grant } : {}),
+        ...(taskId !== undefined ? { taskId } : {}),
+        ...(drop && drop.length > 0 ? { drop } : {}),
       };
     }
     if (
@@ -338,6 +428,8 @@ export function sentryExtension(opts: {
   fetchImpl?: typeof fetch;
   /** Where an allowed call's scope goes, for the sandbox's operations (#248, #249). Omitted: dropped. */
   scopes?: ScopeBoard;
+  /** The session's task and the drop of a new one, for the sandbox's next Exec (aiac-intent #283). Omitted: none. */
+  drops?: TaskDrops;
   /** The calls run in a scoped microVM (`scopedTier`): Sentry records their scope, and its `scoped_code` setting
    * decides whether a bash call may run code it cannot read there (#253, aiac-intent #272). */
   scoped?: boolean;
@@ -410,6 +502,9 @@ export function sentryExtension(opts: {
         return { block: true, reason: `${decision.ask.reason} ${ASKED_NOTE}` };
       }
       if ('block' in decision) return decision;
+      // The first allowed call of a new task sets its drop aside for the sandbox's next Exec, whichever tool's it
+      // is (aiac-intent #283). Only an allowed call: a refused one runs no Exec, so it does not change the task.
+      opts.drops?.decided(decision.taskId, decision.drop);
       const command = (event.input as { command?: unknown }).command;
       if (
         (decision.scope || decision.grant) &&

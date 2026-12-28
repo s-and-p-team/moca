@@ -1035,6 +1035,7 @@ func (s *Session) runOne(ctx context.Context, connDone <-chan struct{}, send fun
 		Read:            e.GetScope().GetRead(),
 		Write:           e.GetScope().GetWrite(),
 		Grant:           specGrant(e.GetGrant()),
+		Drop:            e.GetDrop(),
 	}, sink)
 
 	var frame *pb.WorkerFrame

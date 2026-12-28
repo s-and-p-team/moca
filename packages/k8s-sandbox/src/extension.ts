@@ -12,9 +12,11 @@ import type { CapacityLatch } from './capacity-latch.js';
 import type { SandboxContext, SandboxTransport } from './transport.js';
 import {
   createPodBashOps,
+  type DropBox,
   type FileScope,
   type ScopeFor,
   scopedExec,
+  droppingExec,
   createPodEditOps,
   createPodFindOps,
   createPodLsOps,
@@ -82,6 +84,11 @@ export function k8sSandboxExtension(opts: {
   scopeFor?: ScopeFor;
   /** The scope of a write or an edit, from the authority that allowed it (#249). Omitted: no scope. */
   fileScope?: FileScope;
+  /**
+   * The drop of the session's new task, from the same authority (aiac-intent #283): the first Exec of any tool the
+   * authority decides carries it. Omitted: no drop.
+   */
+  drops?: DropBox;
 }): ExtensionFactory {
   return (pi: ExtensionAPI) => {
     if (!opts?.transport) {
@@ -117,41 +124,35 @@ export function k8sSandboxExtension(opts: {
     const fastBase = opts.fastTransport ?? opts.transport;
     const streamTransport = watch(streamBase);
     const fastTransport = watch(fastBase);
+    // The drop of the session's new task (aiac-intent #283) rides the first Exec of the tools below, whichever
+    // comes first; the user's `!` is no tool call, and never carries it.
+    const fastExec = droppingExec(fastTransport.exec, opts.drops);
+    const streamExec = droppingExec(streamTransport.exec, opts.drops);
 
     // Fast request/response ops → the fast tier.
-    pi.registerTool(
-      createReadTool(localCwd, { operations: createPodReadOps(fastTransport.exec, ctx) }),
-    );
+    pi.registerTool(createReadTool(localCwd, { operations: createPodReadOps(fastExec, ctx) }));
     // A write's and an edit's Execs run in the same view as an allowed bash call (#249): the scope of the
     // latest write or edit Sentry allowed, so a granted path reaches the workspace and nothing else does.
     pi.registerTool(
       createWriteTool(localCwd, {
-        operations: createPodWriteOps(scopedExec(fastTransport.exec, opts.fileScope), ctx),
+        operations: createPodWriteOps(scopedExec(fastExec, opts.fileScope), ctx),
       }),
     );
     pi.registerTool(
       createEditTool(localCwd, {
-        operations: createPodEditOps(
-          fastTransport.exec,
-          ctx,
-          scopedExec(fastTransport.exec, opts.fileScope),
-        ),
+        operations: createPodEditOps(fastExec, ctx, scopedExec(fastExec, opts.fileScope)),
       }),
     );
-    pi.registerTool(
-      createLsTool(localCwd, { operations: createPodLsOps(fastTransport.exec, ctx) }),
-    );
-    pi.registerTool(
-      createFindTool(localCwd, { operations: createPodFindOps(fastTransport.exec, ctx) }),
-    );
+    pi.registerTool(createLsTool(localCwd, { operations: createPodLsOps(fastExec, ctx) }));
+    pi.registerTool(createFindTool(localCwd, { operations: createPodFindOps(fastExec, ctx) }));
 
     // Streaming / long-running ops → the stream tier.
     pi.registerTool(
       createBashTool(localCwd, {
-        operations: createPodBashOps(streamTransport.exec, ctx, opts.scopeFor),
+        operations: createPodBashOps(streamExec, ctx, opts.scopeFor),
       }),
     );
-    pi.registerTool(createPodGrepTool(localCwd, streamTransport.exec, ctx));
+    pi.registerTool(createPodGrepTool(localCwd, streamExec, ctx));
     pi.on('user_bash', () => ({ operations: createPodBashOps(streamTransport.exec, ctx) })); // The user's `!`: no authority decided it.
 
     // STOP SPENDING THE TURN ON A HOST THAT IS REFUSING WORK (#452).

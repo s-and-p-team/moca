@@ -84,6 +84,10 @@ type Request struct {
 	// since. The guest then skips the ownership pass and only lists the workspace. The host keeps the mark, never
 	// the workspace, so a command cannot forge it. omitempty, as Hide.
 	WorkspaceNormalised bool `json:"workspace_normalised,omitempty"`
+	// Drop is the call's drop (aiac-intent #283): glob patterns, relative to the workspace root and with the
+	// scope's rules (scope.go), of the paths the agent removes, as root, before anything else in a per-exec
+	// command (drop.go). A drop that fails fails the request before the command runs. omitempty, as Hide.
+	Drop []string `json:"drop,omitempty"`
 	// NormaliseWorkspace asks the guest to normalise the workspace before the
 	// command runs. omitempty for the same compatibility reason as Lease.
 	NormaliseWorkspace bool `json:"normalise_workspace,omitempty"`
