@@ -35,6 +35,18 @@ type grantBound interface {
 	bindGrants(current func(vmID string) []Grant)
 }
 
+// brokeredHosts is a CredentialPolicy that names, beyond what Lookup lends, the destinations it
+// brokers for a run whether or not this caller holds a grant now (aiac-intent #281, the filtered
+// policy). The proxy intercepts such a destination for every caller of the run, so an ungranted
+// HTTPS request reaches the upstream through the interceptor (with the guest's own stand-in
+// Authorization), not through a blind tunnel the guest's trust store could not verify: the guest
+// trusts only the interception CA.
+type brokeredHosts interface {
+	// Brokered reports whether host:port is a brokered credential's destination for c's run.
+	// A non-nil error means "unknown": the caller refuses with 503 credential_unavailable.
+	Brokered(c Caller, host string, port int) (bool, error)
+}
+
 // CredentialPolicy looks up the credentials an owner holds for a host. A host
 // with any credential on the requested port is never tunnelled or forwarded
 // blind (I5): it is intercepted, or refused.

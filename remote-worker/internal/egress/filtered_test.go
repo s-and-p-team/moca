@@ -2,7 +2,9 @@ package egress
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,6 +25,12 @@ const filteredHost = "api.example.internal"
 // lend it all the same.
 func writeStore(t *testing.T, root, sid, hostPort string) {
 	t.Helper()
+	writeStoreHosts(t, root, sid, hostPort, hostPort)
+}
+
+// writeStoreHosts is writeStore with the blocked file's (never lendable) credential at its own host.
+func writeStoreHosts(t *testing.T, root, sid, hostPort, blockedHostPort string) {
+	t.Helper()
 	dir := filepath.Join(root, sid)
 	if err := os.MkdirAll(filepath.Join(dir, "files", "deploy"), 0o700); err != nil {
 		t.Fatal(err)
@@ -34,7 +42,7 @@ func writeStore(t *testing.T, root, sid, hostPort string) {
 		},
 		"credentials": map[string]map[string]string{
 			"company-api": {"file": ".env", "key": "COMPANY_API_TOKEN", "host": hostPort, "header": "Authorization", "scheme": "Bearer"},
-			"deploy":      {"file": "deploy/deploy_key.pem", "key": "KEY", "host": hostPort, "header": "Authorization", "scheme": "Bearer"},
+			"deploy":      {"file": "deploy/deploy_key.pem", "key": "KEY", "host": blockedHostPort, "header": "Authorization", "scheme": "Bearer"},
 		},
 	}
 	b, err := json.Marshal(m)
@@ -265,5 +273,111 @@ func TestInterceptHonoursCredentialMethods(t *testing.T) {
 	g.raw(e.reqLine("DELETE", "/x", "Authorization: Bearer own"))
 	if resp, _ := g.readResp(); resp.StatusCode != 200 || e.up.last(t).Header.Get("Authorization") != "Bearer own" {
 		t.Fatalf("DELETE: %d %q", resp.StatusCode, e.up.last(t).Header.Get("Authorization"))
+	}
+}
+
+// Brokered names the host:port of a brokered file's credential, for every caller of the run, granted or
+// not; a blocked file's credential, another port, a run with no store and a bad session id broker nothing.
+func TestFilteredBrokered(t *testing.T) {
+	root := t.TempDir()
+	writeStoreHosts(t, root, "run-a", filteredHost+":443", "blocked.example.internal:443")
+	f, _ := NewFilteredCredentials(root)
+	cases := []struct {
+		sid, host string
+		port      int
+		want      bool
+	}{
+		{"run-a", filteredHost, 443, true},
+		{"run-a", filteredHost, 8443, false},
+		{"run-a", "blocked.example.internal", 443, false},
+		{"run-a", "other.example", 443, false},
+		{"run-missing", filteredHost, 443, false},
+		{"..", filteredHost, 443, false},
+		{"", filteredHost, 443, false},
+	}
+	for _, tc := range cases {
+		got, err := f.Brokered(Caller{VMID: "vm-9", SessionID: tc.sid}, tc.host, tc.port)
+		if err != nil || got != tc.want {
+			t.Errorf("%s %s:%d: %v, %v; want %v", tc.sid, tc.host, tc.port, got, err, tc.want)
+		}
+	}
+	// A store that is there but cannot be read is unknown, not "nothing brokered".
+	if err := os.WriteFile(filepath.Join(root, "run-a", "manifest.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Brokered(Caller{SessionID: "run-a"}, filteredHost, 443); err == nil {
+		t.Fatal("an unreadable manifest brokered without an error")
+	}
+}
+
+// The act-two bug: an ungranted HTTPS call to a brokered host was a blind tunnel, so the guest met the
+// upstream's own certificate (a CA it does not trust) and failed on TLS. It is intercepted: the guest's
+// handshake (trusting only the interception CA) succeeds and the request reaches the upstream with the
+// guest's stand-in, verified with the configured roots. A granted call on the same host is injected.
+func TestFilteredInterceptsAnUngrantedBrokeredHost(t *testing.T) {
+	root := t.TempDir()
+	f, err := NewFilteredCredentials(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newICEnv(t, icOpts{mod: func(c *Config) { c.Credentials = f }})
+	hp := fmt.Sprintf("up.test:%d", e.up.port)
+	writeStore(t, root, "run-a", hp)
+	standIn := "Authorization: Bearer stand-in"
+
+	g := e.open() // no grant
+	resp, body := e.get(g, "/customers/globex/export", standIn)
+	if resp.StatusCode != 200 || body != "ok:/customers/globex/export" {
+		t.Fatalf("ungranted request: %d %q", resp.StatusCode, body)
+	}
+	if got := e.up.last(t).Header.Get("Authorization"); got != "Bearer stand-in" {
+		t.Fatalf("ungranted request: upstream Authorization %q, want the stand-in", got)
+	}
+	if ev := e.h.sink.waitEvent(t, DecisionForward); ev.Credential != "" || ev.Host != "up.test" {
+		t.Fatalf("ungranted request's event %+v", ev)
+	}
+
+	if err := e.h.p.Rebind("vm-1", []Grant{{Credential: "company-api", Host: hp, PathPrefix: "/customers/acme/", Methods: []string{"GET"}}}); err != nil {
+		t.Fatal(err)
+	}
+	g2 := e.open()
+	if resp, _ := e.get(g2, "/customers/acme/export", standIn); resp.StatusCode != 200 || e.up.last(t).Header.Get("Authorization") != "Bearer real-token" {
+		t.Fatalf("granted request: %d, upstream Authorization %q", resp.StatusCode, e.up.last(t).Header.Get("Authorization"))
+	}
+	if strings.Contains(e.h.sink.jsonText(), "real-token") {
+		t.Fatal("the audit carries the token")
+	}
+}
+
+// A host the manifest does not list for a brokered credential stays a blind tunnel: the guest meets the
+// upstream's own certificate, not an interception leaf. That holds for a host only a blocked file's
+// credential names: it is not intercepted on that credential's account.
+func TestFilteredTunnelsAHostNotBrokered(t *testing.T) {
+	for name, store := range map[string]func(t *testing.T, root, hp string){
+		"not in the manifest": func(t *testing.T, root, _ string) {
+			writeStore(t, root, "run-a", "other.example.internal:443")
+		},
+		"a blocked file's host": func(t *testing.T, root, hp string) {
+			writeStoreHosts(t, root, "run-a", "other.example.internal:443", hp)
+		},
+		"no store": func(*testing.T, string, string) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			f, err := NewFilteredCredentials(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := newICEnv(t, icOpts{mod: func(c *Config) { c.Credentials = f }})
+			store(t, root, fmt.Sprintf("up.test:%d", e.up.port))
+			g := e.open()
+			err = g.tc.Handshake()
+			var ua x509.UnknownAuthorityError
+			if !errors.As(err, &ua) {
+				t.Fatalf("guest handshake: %v; want the upstream's own certificate (unknown authority)", err)
+			}
+			g.c.Close() // the tunnel's event is written when it ends
+			e.h.sink.waitEvent(t, DecisionTunnel)
+		})
 	}
 }

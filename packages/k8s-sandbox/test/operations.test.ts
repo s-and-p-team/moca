@@ -9,6 +9,7 @@ import {
   createPodBashOps,
   scopedExec,
   droppingExec,
+  withTarget,
   createPodLsOps,
   createPodFindOps,
 } from '../src/operations.js';
@@ -400,21 +401,86 @@ describe('file ops scope (aiac-intent #249)', () => {
     ]);
   });
 
-  it("runs an edit's access test and read on the plain exec, and only its write on the scoped one (#250)", async () => {
-    const plain: string[] = [];
-    const scoped: string[] = [];
+  it("runs an edit's access test and read with no view, and only its write in the write's view (#250)", async () => {
+    const seen: Array<{ command: string; scope?: unknown }> = [];
     const reply = { stdout: Buffer.from('x'), exitCode: 0, truncated: false };
     const ops = createPodEditOps(
-      async (command) => (plain.push(command), reply),
+      async (command, opts) => (seen.push({ command, scope: opts?.scope }), reply),
       cfg,
-      async (command) => (scoped.push(command), reply),
+      () => ({ hide: [], write: ['**/*.txt'] }),
     );
     await ops.access('/head/a.txt');
     await ops.readFile('/head/a.txt');
     await ops.writeFile('/head/a.txt', 'y');
-    expect(plain.length).toBe(2);
-    expect(scoped).toHaveLength(1);
-    expect(scoped[0]).toMatch(/^base64 -d > /);
+    expect(seen.map((s) => s.scope)).toEqual([
+      undefined,
+      undefined,
+      { hide: [], write: ['**/*.txt', 'a.txt'] },
+    ]);
+    expect(seen[2].command).toBe("base64 -d > '/workspace/a.txt'");
+  });
+
+  // Act two of the filtering demo (aiac-intent #285): the task grants `customers/globex/*report*`, the folder is
+  // not there yet. The write's folder used to be made in the view (and discarded with it), and the new file, which
+  // only the wildcard names, would have been discarded too: "Write failed in pod".
+  it("makes the write's folder with no view, and writes the file with itself named writable", async () => {
+    const seen: Array<{ command: string; scope?: unknown }> = [];
+    const reply = { stdout: Buffer.from(''), exitCode: 0, truncated: false };
+    const ops = createPodWriteOps(
+      async (command, opts) => (seen.push({ command, scope: opts?.scope }), reply),
+      cfg,
+      () => ({ hide: ['customers/acme/**'], write: ['customers/globex/*report*'] }),
+    );
+    await ops.mkdir('/head/customers/globex');
+    await ops.writeFile('/head/customers/globex/compatibility_report.md', 'r');
+    expect(seen).toEqual([
+      { command: "mkdir -p '/workspace/customers/globex'", scope: undefined },
+      {
+        command: "base64 -d > '/workspace/customers/globex/compatibility_report.md'",
+        scope: {
+          hide: ['customers/acme/**'],
+          write: ['customers/globex/*report*', 'customers/globex/compatibility_report.md'],
+        },
+      },
+    ]);
+  });
+
+  it('names the sandbox path when a write fails', async () => {
+    const ops = createPodWriteOps(
+      async () => ({ stdout: Buffer.from(''), exitCode: 1, truncated: false }),
+      cfg,
+    );
+    await expect(ops.writeFile('/head/customers/r.md', 'r')).rejects.toThrow(
+      'Write failed in pod: /workspace/customers/r.md',
+    );
+  });
+
+  it('adds the target only to a scope that lists paths, and only a workspace literal', () => {
+    const listed = { hide: [], read: ['**'], write: ['docs/**'] };
+    expect(withTarget(listed, '/workspace/a/b.md', '/workspace')).toEqual({
+      ...listed,
+      write: ['docs/**', 'a/b.md'],
+    });
+    expect(withTarget({ hide: [], read: ['**'] }, '/workspace/a.md', '/workspace').write).toEqual([
+      'a.md',
+    ]);
+    const hideOnly = { hide: ['secret/**'] };
+    expect(withTarget(hideOnly, '/workspace/a.md', '/workspace')).toBe(hideOnly);
+    for (const outside of ['/etc/passwd', '/workspace', '/workspace/../etc/x', '/workspacex/a']) {
+      expect(withTarget(listed, outside, '/workspace')).toBe(listed);
+    }
+    for (const pattern of [
+      '/workspace/a*.md',
+      '/workspace/a?.md',
+      '/workspace/[a].md',
+      '/workspace/a\\.md',
+    ]) {
+      expect(withTarget(listed, pattern, '/workspace')).toBe(listed);
+    }
+    expect(withTarget(listed, '/workspace/docs/../a/./b.md', '/workspace').write).toEqual([
+      'docs/**',
+      'a/b.md',
+    ]);
   });
 
   it('is exec itself without a scope source, as before', () => {

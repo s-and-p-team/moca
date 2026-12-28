@@ -8,6 +8,7 @@ import type {
 } from '@earendil-works/pi-coding-agent';
 import type { SandboxContext } from './transport.js';
 import type { ExecGrantOpts, ExecInPod, ExecScopeOpts } from './transport.js';
+import { posix } from 'node:path';
 import { mapPath, shQuote } from './paths.js';
 import { DEFAULT_OUTPUT_CAP } from './transport.js';
 import { sandboxEnv } from './sandbox-env.js';
@@ -60,33 +61,73 @@ export function createPodReadOps(exec: ExecInPod, cfg: SandboxContext): ReadOper
   };
 }
 
-export function createPodWriteOps(exec: ExecInPod, cfg: SandboxContext): WriteOperations {
+/**
+ * `fileScope`, when given, is the scope of the write or edit now running (#249): its `writeFile` Exec runs in that
+ * view, with the file it writes added to the view's writable paths (`withTarget`), so a new file that only a
+ * wildcard of the task's grant names (`customers/globex/*report*`) reaches the workspace instead of being
+ * discarded with the call's view. The folder `mkdir` makes is the folder of that same file, which the authority
+ * allowed writing: it runs on the plain `exec`, since in the view a folder no pattern names whole is discarded,
+ * and the file's write then fails on a missing folder (aiac-intent #285, act two).
+ */
+export function createPodWriteOps(
+  exec: ExecInPod,
+  cfg: SandboxContext,
+  fileScope?: FileScope,
+): WriteOperations {
   const q = mapper(cfg);
   return {
     writeFile: async (p, content) => {
       const b64 = Buffer.from(content).toString('base64');
-      const r = await exec(`base64 -d > ${q(p)}`, { stdin: Buffer.from(b64) });
-      if (r.exitCode !== 0) throw new Error(`Write failed in pod: ${p}`);
+      const scope = fileScope?.();
+      const target = mapPath(p, cfg.headCwd, cfg.podCwd);
+      const r = await exec(`base64 -d > ${shQuote(target)}`, {
+        stdin: Buffer.from(b64),
+        ...(scope ? { scope: withTarget(scope, target, cfg.podCwd) } : {}),
+      });
+      if (r.exitCode !== 0) throw new Error(`Write failed in pod: ${target}`);
     },
     mkdir: async (dir) => {
       const r = await exec(`mkdir -p ${q(dir)}`);
-      if (r.exitCode !== 0) throw new Error(`mkdir failed in pod: ${dir}`);
+      if (r.exitCode !== 0)
+        throw new Error(`mkdir failed in pod: ${mapPath(dir, cfg.headCwd, cfg.podCwd)}`);
     },
   };
 }
 
 /**
- * `writeExec` runs the edit's write (default `exec`). The extension gives it the scoped exec and keeps `exec`
- * plain: the access test and the read only read the one path the authority checked, so they need no scoped VM,
- * and a scoped VM costs every Exec its view (aiac-intent #250: about 35 ms each on nested virtualization).
+ * `scope` with the sandbox path `target` among its writable paths, as a workspace-relative literal (relative to
+ * `podCwd`, as the scope's patterns are). Unchanged when the scope lists no read or write paths (everything not
+ * hidden is writable then, and a list would narrow it), when `target` is not under `podCwd`, or when its relative
+ * form would read as a pattern (a `*`, `?`, `[` or `\\`).
+ */
+export function withTarget(scope: ExecScopeOpts, target: string, podCwd: string): ExecScopeOpts {
+  if (!scope.read?.length && !scope.write?.length) return scope;
+  const rel = posix.relative(podCwd, posix.normalize(target));
+  if (
+    rel === '' ||
+    rel === '..' ||
+    rel.startsWith('../') ||
+    posix.isAbsolute(rel) ||
+    /[*?[\\]/.test(rel) ||
+    scope.write?.includes(rel)
+  ) {
+    return scope;
+  }
+  return { ...scope, write: [...(scope.write ?? []), rel] };
+}
+
+/**
+ * The edit's access test and read run on `exec`, with no view: they only read the one path the authority checked,
+ * so they need no scoped VM, and a scoped VM costs every Exec its view (aiac-intent #250: about 35 ms each on
+ * nested virtualization). Its write runs as a write's (`createPodWriteOps`), in `fileScope`'s view.
  */
 export function createPodEditOps(
   exec: ExecInPod,
   cfg: SandboxContext,
-  writeExec: ExecInPod = exec,
+  fileScope?: FileScope,
 ): EditOperations {
   const read = createPodReadOps(exec, cfg);
-  const write = createPodWriteOps(writeExec, cfg);
+  const write = createPodWriteOps(exec, cfg, fileScope);
   const q = mapper(cfg);
   return {
     readFile: read.readFile,
