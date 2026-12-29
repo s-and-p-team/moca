@@ -1977,6 +1977,8 @@ check "assemble_rootfs appends a credential helper to the STAGED /etc/gitconfig"
   "$([ "$(fn_body assemble_rootfs | grep -cF '>>"$STAGE/rootfs-tree/etc/gitconfig"')" -ge 1 ] && echo yes || echo no)" "yes"
 check "the credential helper prints the placeholder password" \
   "$([ "$(fn_body assemble_rootfs | grep -cF 'password=moca-placeholder')" -ge 1 ] && echo yes || echo no)" "yes"
+check "the staged /etc/gitconfig marks the workspace safe (a root per-Exec command owns no repository there)" \
+  "$([ "$(fn_body assemble_rootfs | grep -cxF '	directory = /workspace')" -ge 1 ] && echo yes || echo no)" "yes"
 check "check_egress_listener dials the guest listener over /dev/tcp" \
   "$([ "$(fn_body check_egress_listener | grep -cF '/dev/tcp/127.0.0.1/3128')" -ge 1 ] && echo yes || echo no)" "yes"
 check "check_egress_listener fails the build unless the output is 'listening'" \
