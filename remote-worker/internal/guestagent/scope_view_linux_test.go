@@ -82,8 +82,14 @@ func inViewRun(t *testing.T, root string, hide, read, write []string, writes map
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
+	upper, work, err := makeOverlayLayers(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := planView(entries, hide, read, write)
+	files := writableFiles(root, plan.Write)
 	task, _ := json.Marshal(map[string]any{
-		"spec":   viewSpec{Root: root, Plan: planView(entries, hide, read, write), Base: filepath.Join(dir, "view")},
+		"spec":   viewSpec{Root: root, Plan: plan, Base: filepath.Join(dir, "view"), Upper: upper, Work: work},
 		"writes": writes, "reads": reads, "runs": runs,
 	})
 	cmd := exec.Command(os.Args[0], "-test.run=^TestViewChild$", "-test.count=1")
@@ -102,6 +108,10 @@ func inViewRun(t *testing.T, root string, hide, read, write []string, writes map
 	var r viewReport
 	if err := json.Unmarshal([]byte(line), &r); err != nil {
 		t.Fatalf("no report: %v\n%s", err, out)
+	}
+	// As runView does when the command ends: the granted files' changes go to the workspace.
+	if err := applyFileWrites(root, upper, files, 0, 0); err != nil {
+		t.Fatalf("applyFileWrites: %v", err)
 	}
 	return r
 }
@@ -190,6 +200,43 @@ func TestAChangeToAWritablePathReachesTheWorkspace(t *testing.T) {
 	}
 	if got, _ := readReal(t, root, "parser.py"); got != "v2\n" {
 		t.Fatalf("the workspace's parser.py = %q, want the command's change", got)
+	}
+}
+
+// aiac-intent #286: a granted file was bound into the view, so `rm` of it failed ("device or resource busy") and
+// an agent's throwaway file stayed in the project. It is now removed, in the view and then in the workspace.
+func TestARemovalOfAWritableFileReachesTheWorkspace(t *testing.T) {
+	root := viewWorkspace(t)
+	r := inViewRun(t, root, demoHide, demoRead, []string{"parser.py", "README.md", "scratch.py"},
+		map[string]string{"scratch.py": "throwaway\n"}, nil, []string{"rm parser.py && echo removed", "rm scratch.py && echo removed"})
+	for i, run := range r.Runs {
+		if strings.Contains(run, "ERR") || !strings.Contains(run, "removed") {
+			t.Fatalf("run %d in the view: %q, want the removal to succeed", i, run)
+		}
+	}
+	if _, ok := readReal(t, root, "parser.py"); ok {
+		t.Fatal("parser.py is still in the workspace after the command removed it")
+	}
+	if _, ok := readReal(t, root, "scratch.py"); ok {
+		t.Fatal("scratch.py, made and removed by the command, is in the workspace")
+	}
+	if got, _ := readReal(t, root, "README.md"); got != "readme\n" {
+		t.Fatalf("README.md = %q, want it untouched", got)
+	}
+}
+
+// A granted file the command renames away is gone from the workspace; the new name is outside the scope.
+func TestARenameOfAWritableFileRemovesItAndKeepsNothingOutsideTheScope(t *testing.T) {
+	root := viewWorkspace(t)
+	r := inViewRun(t, root, demoHide, demoRead, demoWrite, nil, nil, []string{"mv parser.py elsewhere.py && echo moved"})
+	if strings.Contains(r.Runs[0], "ERR") {
+		t.Fatalf("mv in the view: %q", r.Runs[0])
+	}
+	if _, ok := readReal(t, root, "parser.py"); ok {
+		t.Fatal("parser.py is still in the workspace after the command moved it")
+	}
+	if _, ok := readReal(t, root, "elsewhere.py"); ok {
+		t.Fatal("elsewhere.py, outside the scope, reached the workspace")
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -38,6 +39,11 @@ type viewSpec struct {
 	GID  int      `json:"gid"`
 	Plan viewPlan `json:"plan"`
 	Base string   `json:"base"`
+	// Upper and Work are the overlay's upper and work layers, in the agent's own root-only folder (not in the
+	// shim's tmpfs, which goes with the command's mount namespace), so the agent can apply a granted file's change
+	// after the command (applyFileWrites). Empty: both are made in the tmpfs at Base.
+	Upper string `json:"upper,omitempty"`
+	Work  string `json:"work,omitempty"`
 }
 
 var viewSeq atomic.Int64
@@ -88,7 +94,13 @@ func (a *Agent) runView(req Request, stdin []byte, w *frameWriter) (End, error) 
 		return End{}, fmt.Errorf("guest-agent: scope: %w", err)
 	}
 	defer os.RemoveAll(dir)
-	spec, err := writeViewSpec(dir, viewSpec{Root: root, UID: lo.UID, GID: lo.GID, Plan: plan, Base: filepath.Join(dir, "view")})
+	upper, work, err := makeOverlayLayers(dir)
+	if err != nil {
+		return End{}, fmt.Errorf("guest-agent: scope: %w", err)
+	}
+	files := writableFiles(root, plan.Write)
+	spec, err := writeViewSpec(dir, viewSpec{Root: root, UID: lo.UID, GID: lo.GID, Plan: plan, Base: filepath.Join(dir, "view"),
+		Upper: upper, Work: work})
 	if err != nil {
 		return End{}, fmt.Errorf("guest-agent: scope: %w", err)
 	}
@@ -106,6 +118,11 @@ func (a *Agent) runView(req Request, stdin []byte, w *frameWriter) (End, error) 
 		steps["shim_and_command"] = ran.Sub(mark).Microseconds()
 	}
 	mark = ran
+	// A granted file's change, its removal included, is in the overlay's upper layer: it goes to the workspace now.
+	if err := applyFileWrites(root, upper, files, lo.UID, lo.GID); err != nil && runErr == nil {
+		runErr = fmt.Errorf("guest-agent: scope: apply the command's writes: %w", err)
+	}
+	step("apply")
 	// The command's own writes are in the workspace's page cache; the host's sync ran inside the command's view.
 	unix.Sync()
 	step("sync")
@@ -342,7 +359,11 @@ func buildView(spec viewSpec) error {
 		return fmt.Errorf("mount the view's tmpfs: %w", err)
 	}
 	real, upper, work := base+"/real", base+"/upper", base+"/work"
-	for _, d := range []string{real, upper, work} {
+	mk := []string{real, upper, work}
+	if spec.Upper != "" && spec.Work != "" {
+		upper, work, mk = spec.Upper, spec.Work, []string{real}
+	}
+	for _, d := range mk {
 		if err := os.Mkdir(d, 0o700); err != nil {
 			return err
 		}
@@ -364,6 +385,14 @@ func buildView(spec viewSpec) error {
 		return fmt.Errorf("mount the overlay: %w", err)
 	}
 	for _, rel := range spec.Plan.Write {
+		// A granted file is not bound: a bound file is a mount point, which the command could change but never
+		// remove or rename ("device or resource busy"). Its change goes to the overlay's upper layer, and the agent
+		// applies it to the workspace when the command ends (applyFileWrites). A granted folder is bound whole.
+		if spec.Upper != "" && rel != "." {
+			if st, err := os.Lstat(filepath.Join(real, filepath.FromSlash(rel))); err == nil && !st.IsDir() {
+				continue
+			}
+		}
 		if err := bindInView(real, root, rel, false); err != nil {
 			return fmt.Errorf("bind %s read-write: %w", rel, err)
 		}
@@ -464,4 +493,107 @@ func readShimTiming(dir string) (shimTiming, error) {
 		err = json.Unmarshal(data, &t)
 	}
 	return t, err
+}
+
+// makeOverlayLayers makes the overlay's upper and work layers in dir, the scoped command's own root-only folder.
+func makeOverlayLayers(dir string) (upper, work string, err error) {
+	upper, work = filepath.Join(dir, "upper"), filepath.Join(dir, "work")
+	for _, d := range []string{upper, work} {
+		if err := unix.Mkdir(d, 0o700); err != nil {
+			return "", "", fmt.Errorf("make the overlay's layer %s: %w", d, err)
+		}
+	}
+	return upper, work, nil
+}
+
+// writableFiles is the plan's writable paths that are not folders in the workspace: a file there, or a file the
+// command may make (makeGrantedPaths made it, empty). These are applied after the command, not bound.
+func writableFiles(root string, write []string) []string {
+	var files []string
+	for _, rel := range write {
+		if rel == "." {
+			continue
+		}
+		if st, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); err == nil && !st.IsDir() {
+			files = append(files, rel)
+		}
+	}
+	return files
+}
+
+// applyFileWrites applies to the workspace what the command did to each granted file, as the overlay's upper
+// layer holds it: a whiteout (a 0:0 character device) removes the file, a regular file replaces it (written beside
+// it and renamed over it, the exec identity's, with the command's mode), and no entry leaves it as it was. Every
+// path is resolved beneath root with no symlink, so the command cannot point a write elsewhere.
+func applyFileWrites(root, upper string, files []string, uid, gid int) error {
+	rootFD, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(rootFD)
+	var errs []error
+	for _, rel := range files {
+		if err := applyFileWrite(rootFD, upper, rel, uid, gid); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", rel, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func applyFileWrite(rootFD int, upper, rel string, uid, gid int) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(filepath.Join(upper, filepath.FromSlash(rel)), &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil // The command left it as it was.
+		}
+		return err
+	}
+	dir, base := filepath.Dir(filepath.FromSlash(rel)), filepath.Base(rel)
+	parentFD, err := unix.Openat2(rootFD, dir, &unix.OpenHow{
+		Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return err
+	}
+	defer unix.Close(parentFD)
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFCHR:
+		if st.Rdev != 0 {
+			return fmt.Errorf("a device in the upper layer, not a whiteout")
+		}
+		if err := unix.Unlinkat(parentFD, base, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			return err
+		}
+		return nil
+	case unix.S_IFREG:
+		src, err := os.Open(filepath.Join(upper, filepath.FromSlash(rel)))
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		tmp := "." + base + ".moca-apply"
+		fd, err := unix.Openat(parentFD, tmp, unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+		if err != nil {
+			return err
+		}
+		dst := os.NewFile(uintptr(fd), tmp)
+		_, err = io.Copy(dst, src)
+		if err == nil {
+			err = dst.Chown(uid, gid)
+		}
+		if err == nil {
+			err = dst.Chmod(os.FileMode(st.Mode & 0o777))
+		}
+		if cerr := dst.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = unix.Renameat(parentFD, tmp, parentFD, base)
+		}
+		if err != nil {
+			_ = unix.Unlinkat(parentFD, tmp, 0)
+		}
+		return err
+	default:
+		return nil // A folder or a link in its place: not a file's change, and not applied.
+	}
 }
