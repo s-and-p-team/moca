@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   FILTER_MARKER,
+  FilteredRuns,
   filterWorkspace,
   readFilterSpec,
+  readFilteredCount,
   SentryFilterError,
 } from '../src/sentry-filter.js';
 
@@ -34,15 +36,19 @@ interface Call {
   opts?: { kind?: 'filter'; stdin?: Buffer };
 }
 
-/** A sandbox whose workspace marker is real state: the mark script sets it, the check script reads it. */
-function fakeSandbox(filterExit = 0) {
+/**
+ * A sandbox whose workspace marker is real state: the mark script sets it, the check script reads it. A filter Exec
+ * answers `filterOut` as its stdout (the worker's count; none by default, as from a worker before the count).
+ */
+function fakeSandbox(filterExit = 0, filterOut = '') {
   let marked = false;
+  let seeded = false;
   const calls: Call[] = [];
   const transport = {
     exec: async (command: string, opts?: Call['opts']) => {
       calls.push({ command, ...(opts ? { opts } : {}) });
       if (opts?.kind === 'filter') {
-        return { stdout: Buffer.alloc(0), exitCode: filterExit, truncated: false };
+        return { stdout: Buffer.from(filterOut), exitCode: filterExit, truncated: false };
       }
       if (command.includes(`if [ -e ${FILTER_MARKER} ]`)) {
         return {
@@ -52,10 +58,23 @@ function fakeSandbox(filterExit = 0) {
         };
       }
       if (command.includes(`mv -f ${FILTER_MARKER}.tmp`)) marked = true;
+      if (command.includes('.moca-seeded')) {
+        // The seed's guard: it runs the seed (and says so) only in a workspace without its marker.
+        const ran = !seeded;
+        seeded = true;
+        return { stdout: Buffer.from(ran ? 'moca-seed-ran\n' : ''), exitCode: 0, truncated: false };
+      }
       return { stdout: Buffer.alloc(0), exitCode: 0, truncated: false };
     },
   };
-  return { transport, calls, filters: () => calls.filter((c) => c.opts?.kind === 'filter') };
+  return {
+    transport,
+    calls,
+    filters: () => calls.filter((c) => c.opts?.kind === 'filter'),
+    unmark: () => void (marked = false),
+    /** A workspace reset: neither marker is there, and the seed runs again. */
+    reset: () => void ((marked = false), (seeded = false)),
+  };
 }
 
 function fakeSentry(answer: () => Response) {
@@ -132,6 +151,15 @@ describe('filterWorkspace', () => {
     expect(sb.calls.some((c) => c.command.includes(`mv -f ${FILTER_MARKER}.tmp`))).toBe(false);
   });
 
+  it("readFilteredCount reads the worker's line, and nothing else", () => {
+    expect(readFilteredCount(Buffer.from('filtered: 2 held, 1 new\n'))).toEqual({
+      held: 2,
+      fresh: 1,
+    });
+    expect(readFilteredCount(Buffer.from(''))).toBeUndefined();
+    expect(readFilteredCount(Buffer.from('filtered: two held, 1 new\n'))).toBeUndefined();
+  });
+
   it('readFilterSpec refuses a credential use of the wrong shape', () => {
     expect(() => readFilterSpec({ files: [], credentials: { a: { host: 1 } } })).toThrow(
       SentryFilterError,
@@ -140,11 +168,100 @@ describe('filterWorkspace', () => {
   });
 });
 
+describe('filterWorkspace remembers a filtered run, and then runs no Exec (aiac-intent #280)', () => {
+  const turn = (
+    sb: ReturnType<typeof fakeSandbox>,
+    runs: FilteredRuns,
+    sentry = fakeSentry(() => json(SPEC)),
+    sandboxId = 'py-1',
+  ) =>
+    filterWorkspace(sb.transport, '/workspace', 's1', settings, sentry.fetchImpl, {
+      runs,
+      sandboxId,
+    });
+
+  it('after a filter whose store holds files, the next turn runs no Exec', async () => {
+    const runs = new FilteredRuns();
+    const sb = fakeSandbox(0, 'filtered: 2 held, 2 new\n');
+    expect(await turn(sb, runs)).toBe('filtered');
+    const execs = sb.calls.length;
+    expect(await turn(sb, runs)).toBe('remembered');
+    expect(sb.calls).toHaveLength(execs);
+  });
+
+  it('a filter whose store holds none is not remembered: a project seeded later is filtered next turn', async () => {
+    const runs = new FilteredRuns();
+    const sb = fakeSandbox(0, 'filtered: 0 held, 0 new\n');
+    expect(await turn(sb, runs)).toBe('filtered');
+    expect(runs.has('s1', 'py-1')).toBe(false);
+    // The demo seeds its project and removes the marker: the next turn checks, and filters it.
+    sb.unmark();
+    expect(await turn(sb, runs)).toBe('filtered');
+    expect(sb.filters()).toHaveLength(2);
+  });
+
+  it('a filter Exec without a count (an older worker) is not remembered', async () => {
+    const runs = new FilteredRuns();
+    const sb = fakeSandbox();
+    await turn(sb, runs);
+    expect(runs.has('s1', 'py-1')).toBe(false);
+  });
+
+  it('the marker seen is remembered', async () => {
+    const runs = new FilteredRuns();
+    const sb = fakeSandbox(); // a filter with no count: only the marker can say it
+    await turn(sb, runs);
+    expect(await turn(sb, runs)).toBe('already');
+    const execs = sb.calls.length;
+    expect(await turn(sb, runs)).toBe('remembered');
+    expect(sb.calls).toHaveLength(execs);
+  });
+
+  it('a reset forgets: the next turn checks the marker, and filters a workspace without it', async () => {
+    const runs = new FilteredRuns();
+    const sb = fakeSandbox(0, 'filtered: 2 held, 2 new\n');
+    await turn(sb, runs);
+    runs.forget('s1');
+    sb.unmark(); // the reset workspace has no marker
+    expect(await turn(sb, runs)).toBe('filtered');
+    expect(sb.filters()).toHaveLength(2);
+  });
+
+  it('a run on another sandbox is checked again', async () => {
+    const runs = new FilteredRuns();
+    const sb = fakeSandbox(0, 'filtered: 2 held, 2 new\n');
+    await turn(sb, runs);
+    sb.unmark();
+    expect(await turn(sb, runs, undefined, 'py-2')).toBe('filtered');
+  });
+
+  it('is bounded: the least recently used run goes first', () => {
+    const runs = new FilteredRuns(2);
+    runs.remember('a', 'x');
+    runs.remember('b', 'x');
+    expect(runs.has('a', 'x')).toBe(true); // a is now the most recently used
+    runs.remember('c', 'x');
+    expect(runs.size).toBe(2);
+    expect(runs.has('b', 'x')).toBe(false);
+    expect(runs.has('a', 'x')).toBe(true);
+    expect(runs.has('c', 'x')).toBe(true);
+  });
+});
+
 describe('acquireTurnSandbox filters the workspace when Sentry is on (aiac-intent #280)', () => {
-  async function acquire(sentryEnv: boolean, filterExit = 0) {
+  async function acquire(
+    sentryEnv: boolean,
+    filterExit = 0,
+    o: {
+      sb?: ReturnType<typeof fakeSandbox>;
+      runs?: FilteredRuns;
+      /** The session's previous sandbox, gone: the selection reports its workspace reset. */
+      movedFrom?: string;
+    } = {},
+  ) {
     const { acquireTurnSandbox } = await import('../src/run-turn.js');
     const released: string[] = [];
-    const sb = fakeSandbox(filterExit);
+    const sb = o.sb ?? fakeSandbox(filterExit);
     const sentry = fakeSentry(() => json(SPEC));
     const rec = {
       sandboxId: 'py-1',
@@ -180,12 +297,13 @@ describe('acquireTurnSandbox filters the workspace when Sentry is on (aiac-inten
         makeExecClient: () => ({}) as never,
         makeTransport: () => transport as never,
         affinity: {
-          get: async () => null,
+          get: async () => (o.movedFrom ? { sandboxId: o.movedFrom, tier: '' } : null),
           claim: async (_s: string, e: { sandboxId: string; tier: string }) => e,
           replace: async (_s: string, e: { sandboxId: string; tier: string }) => e,
-          detachedSince: async (_id: string, now: number) => now,
+          detachedSince: async (_id: string, now: number) => (o.movedFrom ? 0 : now),
         },
         sentryFetch: sentry.fetchImpl,
+        filteredRuns: o.runs ?? new FilteredRuns(),
       },
       undefined,
       { id: 'py312', seed: 'echo seeded' },
@@ -200,6 +318,45 @@ describe('acquireTurnSandbox filters the workspace when Sentry is on (aiac-inten
     expect(r.sb.calls[1].command).toContain(`if [ -e ${FILTER_MARKER} ]`);
     expect(r.sb.calls[2].opts?.kind).toBe('filter');
     expect(r.sentry.urls).toEqual(['http://sentry.test/v1/sessions/s-1/filter']);
+  });
+
+  it("a remembered run's next turn runs the seed's Exec only", async () => {
+    const runs = new FilteredRuns();
+    const sb = fakeSandbox(0, 'filtered: 2 held, 2 new\n');
+    await (
+      await acquire(true, 0, { sb, runs })
+    ).got;
+    const execs = sb.calls.length;
+    const r = await acquire(true, 0, { sb, runs });
+    await r.got;
+    expect(sb.calls.slice(execs).map((c) => c.command)).toEqual([
+      expect.stringContaining('.moca-seeded'),
+    ]);
+    expect(r.sentry.urls).toHaveLength(0);
+  });
+
+  it('a workspace the seed ran in again (a reset) is checked and filtered again', async () => {
+    const runs = new FilteredRuns();
+    const sb = fakeSandbox(0, 'filtered: 2 held, 2 new\n');
+    await (
+      await acquire(true, 0, { sb, runs })
+    ).got;
+    sb.reset();
+    await (
+      await acquire(true, 0, { sb, runs })
+    ).got;
+    expect(sb.filters()).toHaveLength(2);
+  });
+
+  it('a workspace the selection reports reset is checked and filtered again', async () => {
+    const runs = new FilteredRuns();
+    runs.remember('s-1', 'py-1'); // stale: the session's workspace on py-1 was filtered before it moved away
+    const sb = fakeSandbox(0, 'filtered: 2 held, 2 new\n');
+    await sb.transport.exec('[ -e .moca-seeded ]'); // seeded already: only the selection can say it was reset
+    const r = await acquire(true, 0, { sb, runs, movedFrom: 'gone-1' });
+    const got = await r.got;
+    expect(got.placement?.workspaceReset?.from).toBe('gone-1');
+    expect(sb.filters()).toHaveLength(1);
   });
 
   it('a failed filter fails the turn and returns the lease', async () => {

@@ -900,3 +900,17 @@ func TestRunnerForwardsAFilter(t *testing.T) {
 		t.Fatalf("pool saw %+v, want one filter Exec with the spec", spy.got)
 	}
 }
+
+// The worker answers a filter Exec with the store's count as the Exec's stdout (aiac-intent #280): the line the
+// harness remembers the run by reaches the Exec's response, exit 0.
+func TestRunnerAnswersAFilterWithTheStoresCount(t *testing.T) {
+	p, _, _, _, _ := filterPool(t, testFilterResult(t))
+	sink := newFrameSink()
+	code, err := Runner{Pool: p}.Run(t.Context(), wexec.Spec{ReqID: 1, WorkspaceKey: "run-a", Kind: wexec.KindFilter, Stdin: []byte(testFilterSpec)}, sink)
+	if err != nil || code != 0 {
+		t.Fatalf("Run = %d, %v; want 0, nil", code, err)
+	}
+	if stdout, stderr, _ := sink.snap(); stdout != "filtered: 2 held, 2 new\n" || stderr != "" {
+		t.Errorf("stdout %q, stderr %q; want the store's count alone", stdout, stderr)
+	}
+}

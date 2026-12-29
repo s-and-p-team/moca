@@ -735,7 +735,10 @@ func (p *pool) ExecPhased(ctx context.Context, key string, e Exec, out Sink, ph 
 		// Under the gate and while the Exec is in flight, so no sweep or Release removes the run's workspace
 		// before its store exists: the two go together (detachRunDirs). The originals never leave the pool.
 		if runErr == nil {
-			runErr = p.storeFiltered(key, filterSpec, res)
+			var held, fresh int
+			if held, fresh, runErr = p.storeFiltered(key, filterSpec, res); runErr == nil && out != nil {
+				out.Stdout(filteredLine(held, fresh)) // what the harness remembers the run by (aiac-intent #280)
+			}
 		}
 		res.Filtered = nil
 	}
