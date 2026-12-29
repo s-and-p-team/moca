@@ -87,6 +87,30 @@ describe('seedWorkspace', () => {
     expect(existsSync(join(root, '.moca-seeded'))).toBe(false);
   });
 
+  it('says whether it ran the seed: in a new or reset workspace, not in a seeded one', async () => {
+    const ws = scratch();
+    const withStdout = {
+      exec: async (command: string) => {
+        try {
+          const stdout = execFileSync('bash', ['-c', command], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          return { stdout, exitCode: 0 };
+        } catch (e) {
+          return { exitCode: (e as { status: number }).status };
+        }
+      },
+    };
+    expect(await seedWorkspace(withStdout, 'py312', 'echo loud > f', ws)).toBe(true);
+    expect(await seedWorkspace(withStdout, 'py312', 'echo loud > f', ws)).toBe(false);
+    execFileSync('rm', ['-f', join(ws, '.moca-seeded')]); // a reset workspace has no marker
+    expect(await seedWorkspace(withStdout, 'py312', 'echo loud > f', ws)).toBe(true);
+    // A transport that gives no stdout: not known to have run.
+    expect(await seedWorkspace({ exec: async () => ({ exitCode: 0 }) }, 'py312', 'true', ws)).toBe(
+      false,
+    );
+  });
+
   it("keeps the seed's output out of the turn, in the workspace's seed log", async () => {
     const ws = scratch();
     await seedWorkspace(realBash, 'py312', 'echo loud; echo louder >&2', ws);

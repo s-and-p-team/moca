@@ -50,7 +50,7 @@ import {
   sentryExtension,
   taskDropsFor,
 } from './sentry-extension.js';
-import { filterWorkspace } from './sentry-filter.js';
+import { FilteredRuns, filteredRuns, filterWorkspace } from './sentry-filter.js';
 import {
   GateDecisionError,
   planSentryGate,
@@ -351,7 +351,7 @@ export async function acquireTurnSandbox(
   env: NodeJS.ProcessEnv,
   headCwd: string,
   sessionId: string | undefined,
-  deps: SelectDeps & { sentryFetch?: typeof fetch } = {},
+  deps: SelectDeps & { sentryFetch?: typeof fetch; filteredRuns?: FilteredRuns } = {},
   tier?: string,
   template?: { id: string; seed?: string; seedSource?: 'build' | 'declared'; build?: string },
 ): Promise<AcquiredTurnSandbox> {
@@ -408,6 +408,7 @@ export async function acquireTurnSandbox(
   };
   // A templated workspace is seeded before the turn's first tool call (session-templates spec §5).
   // The lease is held: a seed that throws must return it, as every other failure after the acquire.
+  let seeded = false;
   if (template?.seed) {
     // The seed may outlast the lease TTL (a clone, an install): renew while it runs, as executeTurn
     // renews for the turn, or the slot is reaped and over-filled under a still-running seed.
@@ -416,7 +417,7 @@ export async function acquireTurnSandbox(
       leaseTimings(env).heartbeatMs,
     );
     try {
-      await seedWorkspace(selected.transport, template.id, template.seed, selected.podCwd);
+      seeded = await seedWorkspace(selected.transport, template.id, template.seed, selected.podCwd);
     } catch (err) {
       await selected.release().catch(() => {});
       // The caller never gets a `closeTransport` for a throwing acquire, so this path has to close
@@ -436,6 +437,11 @@ export async function acquireTurnSandbox(
     try {
       const sentry = readSentrySettings(env);
       if (sentry && sessionId) {
+        // What this process remembers of the run's filter (FilteredRuns) is of the workspace it filtered: a workspace
+        // the selection reports reset, or one the seed has just (re)seeded, is checked again, before its first tool
+        // call. A reset only the workspace marker finds (later, in executeTurn) is forgotten there.
+        const runs = deps.filteredRuns ?? filteredRuns;
+        if (selected.workspaceReset || seeded) runs.forget(sessionId);
         renew = setInterval(
           () => void selected.heartbeat().catch(() => {}),
           leaseTimings(env).heartbeatMs,
@@ -446,6 +452,7 @@ export async function acquireTurnSandbox(
           sessionId,
           sentry,
           deps.sentryFetch,
+          { runs, sandboxId: selected.sandboxId },
         );
       }
     } catch (err) {
@@ -524,6 +531,9 @@ export class SandboxSeedError extends Error {
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
+/** What the seed's Exec prints when it ran the seed (the workspace had no marker): fresh or reset, never a re-run. */
+const SEED_RAN = 'moca-seed-ran';
+
 /**
  * Runs a template's seed in the session's workspace (`workspace`, its podCwd) unless the marker
  * says it has run (spec §5). An exclusive `flock` on the marker's lock file holds concurrent first
@@ -531,7 +541,9 @@ const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
  * leaves no marker, so the next turn runs it again on whatever it left: a seed must be safe to
  * re-run (`cp -a` is; a bare `git clone` into the workspace is not). A workspace reset has no
  * marker and is seeded again. The seed's output goes to SEED_LOG, never into the turn: only the
- * exit code is read, so a chatty seed cannot trip the output cap. Right after the seed, the commit it
+ * exit code is read, and one line of the guard's own (SEED_RAN), so a chatty seed cannot trip the
+ * output cap. Returns whether the seed ran this time (the workspace was new or reset), so the
+ * turn's filter step checks that workspace again. Right after the seed, the commit it
  * left the workspace at is written to SEED_BASELINE (best effort), the base of the turn's patch. When
  * the workspace is a git repository (a seeded checkout), the seed's own files, the baseline among
  * them, are added to its `info/exclude`, so a patch taken with `git add -A` or
@@ -539,12 +551,15 @@ const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
  */
 export async function seedWorkspace(
   transport: {
-    exec: (command: string, opts?: { timeout?: number }) => Promise<{ exitCode: number | null }>;
+    exec: (
+      command: string,
+      opts?: { timeout?: number },
+    ) => Promise<{ exitCode: number | null; stdout?: Buffer }>;
   },
   template: string,
   seed: string,
   workspace = '/workspace',
-): Promise<void> {
+): Promise<boolean> {
   // The baseline is best effort: a seed that leaves no repository still seeds, with no baseline.
   const baseline = `{ git rev-parse --verify -q HEAD >${SEED_BASELINE} 2>/dev/null || rm -f ${SEED_BASELINE}; true; }`;
   const files = [SEED_MARKER, SEED_LOG, SEED_LOCK, SEED_BASELINE];
@@ -552,12 +567,12 @@ export async function seedWorkspace(
   const exclude =
     `{ x="$(git rev-parse --git-path info/exclude 2>/dev/null)" && mkdir -p "$(dirname "$x")" && ` +
     `for f in ${files.map((f) => `/${f}`).join(' ')}; do grep -qxF "$f" "$x" 2>/dev/null || echo "$f" >>"$x"; done; true; }`;
-  const body = `[ -e ${SEED_MARKER} ] || { bash -c ${shq(seed)} >${SEED_LOG} 2>&1 && ${baseline} && ${exclude} && touch ${SEED_MARKER}; }`;
+  const body = `[ -e ${SEED_MARKER} ] || { bash -c ${shq(seed)} >${SEED_LOG} 2>&1 && ${baseline} && ${exclude} && touch ${SEED_MARKER} && echo ${SEED_RAN}; }`;
   // flock(1) is util-linux, in every shipped sandbox image; without it the guard still runs, unlocked.
   const command =
     `cd ${shq(workspace)} && if command -v flock >/dev/null 2>&1; then ` +
     `flock ${SEED_LOCK} bash -c ${shq(body)}; else ${body}; fi`;
-  let res: { exitCode: number | null };
+  let res: { exitCode: number | null; stdout?: Buffer };
   try {
     res = await transport.exec(command, { timeout: 600 });
   } catch (err) {
@@ -565,6 +580,7 @@ export async function seedWorkspace(
     throw new SandboxSeedError(template, (err as Error)?.message ?? String(err));
   }
   if (res.exitCode !== 0) throw new SandboxSeedError(template, res.exitCode);
+  return res.stdout?.toString('utf8').split('\n').includes(SEED_RAN) ?? false;
 }
 
 /** The patch cap's default (SH_TURN_PATCH_MAX_BYTES): 4 MiB, half the transport's output cap. */
@@ -1671,7 +1687,11 @@ async function executeTurnCore(
   // The session's task as Sentry names it, kept across its turns, and the drop a new task's first Exec carries
   // (aiac-intent #283). A reset workspace has its data back, so the task is forgotten and the next call drops again.
   const drops = taskDropsFor(sessionManager.getSessionId());
-  if (workspace.resetNote) drops.forget();
+  if (workspace.resetNote) {
+    drops.forget();
+    // And its filter (aiac-intent #280): the next turn checks the marker again, and filters a workspace without it.
+    filteredRuns.forget(sessionManager.getSessionId());
+  }
   // Sentry's ask of this turn, from its hook to the result (#262).
   const sentryGate = new SentryGateCapture();
   const extensionFactories = [

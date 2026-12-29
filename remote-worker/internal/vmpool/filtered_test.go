@@ -687,3 +687,50 @@ func TestRunOverConnAgainstTheAgentFiltersAndTheStoreHoldsTheOriginals(t *testin
 		t.Fatalf("merge: changed=%v fresh=%d manifest=%+v", changed, fresh, merged)
 	}
 }
+
+// A filter Exec ends with one stdout line, the count the harness remembers the run by (aiac-intent #280): how many
+// files the run's store holds and how many this filter added. A filter that matched nothing holds none; a failed
+// filter says nothing.
+func TestAFilterExecReportsWhatTheStoreHolds(t *testing.T) {
+	p, _, _, _, _ := filterPoolSeq(t, func(n int) []byte {
+		switch n {
+		case 1:
+			return testFilterResult(t, []ga.FilteredFile{}...)
+		case 2:
+			return testFilterResult(t)
+		case 3:
+			return testFilterResult(t, standInFile(t, ".env", []byte("COMPANY_API_TOKEN=tok-123\n")),
+				standInFile(t, "deploy/deploy_key.pem", []byte(testPEM)))
+		case 4:
+			return testFilterResult(t, demoEnv("tok-456")) // one file found; the store still holds both
+		default:
+			return []byte(`{"files": [{"path": "../escape"}]}`)
+		}
+	})
+	filter := func() (string, error) {
+		sink := &capturingSink{}
+		_, err := p.Exec(context.Background(), "run-a", Exec{Kind: ExecKindFilter, Stdin: []byte(testFilterSpec)}, sink)
+		return sink.out(), err
+	}
+	for i, want := range []string{
+		"filtered: 0 held, 0 new\n", // matched nothing: no store
+		"filtered: 2 held, 2 new\n", // the project's two secrets
+		"filtered: 2 held, 0 new\n", // a re-filter that finds only stand-ins
+		"filtered: 2 held, 1 new\n", // a re-seeded secret: the store, not the find, is what is held
+	} {
+		got, err := filter()
+		if err != nil {
+			t.Fatalf("filter %d: %v", i+1, err)
+		}
+		if got != want {
+			t.Errorf("filter %d: stdout %q, want %q", i+1, got, want)
+		}
+	}
+	got, err := filter()
+	if ReasonOf(err) != RefuseFilter {
+		t.Fatalf("err = %v, want a %s refusal", err, RefuseFilter)
+	}
+	if got != "" {
+		t.Errorf("a failed filter's stdout = %q, want none", got)
+	}
+}

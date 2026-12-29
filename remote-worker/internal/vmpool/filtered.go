@@ -90,37 +90,46 @@ func (p *pool) beginFilter(key string, e Exec) (spec ga.FilterSpec, unlock func(
 // storeFiltered checks a filter's result against its spec and merges it into the run's store (mergeFilterStore):
 // a filter that found nothing new writes nothing, so a first filter that matched nothing leaves no store, and a
 // lost harness marker costs one Exec that changes nothing. Any failure fails the Exec, and leaves the store as it
-// was.
-func (p *pool) storeFiltered(key string, spec ga.FilterSpec, res Result) error {
+// was. held is the number of files the run's store holds once the filter is done (0: no store), fresh the number
+// of new originals this filter took out; the Exec reports both to the harness (filteredLine).
+func (p *pool) storeFiltered(key string, spec ga.FilterSpec, res Result) (held, fresh int, err error) {
 	if res.ExitCode != 0 {
-		return p.refuse(RefuseFilter, "filter for %q: the guest ended with %d", key, res.ExitCode)
+		return 0, 0, p.refuse(RefuseFilter, "filter for %q: the guest ended with %d", key, res.ExitCode)
 	}
 	if res.Filtered == nil {
-		return p.refuse(RefuseFilter, "filter for %q: the guest sent no result (an agent without the filter?)", key)
+		return 0, 0, p.refuse(RefuseFilter, "filter for %q: the guest sent no result (an agent without the filter?)", key)
 	}
 	got, err := parseFilterResult(spec, res.Filtered)
 	if err != nil {
-		return p.refuse(RefuseFilter, "filter for %q: %v", key, err)
+		return 0, 0, p.refuse(RefuseFilter, "filter for %q: %v", key, err)
 	}
 	dir, err := p.filteredDir(key)
 	if err != nil {
-		return p.countRefusal(err)
+		return 0, 0, p.countRefusal(err)
 	}
 	old, err := readFilterStore(dir)
 	if err != nil {
-		return p.refuse(RefuseFilter, "filter for %q: read the store: %v", key, err)
+		return 0, 0, p.refuse(RefuseFilter, "filter for %q: read the store: %v", key, err)
 	}
 	m, files, fresh, changed := mergeFilterStore(spec, old, got)
+	held = len(m.Files)
 	if !changed {
 		log.Printf("vmpool: filter for %q: %d file(s) matched, nothing new to take out", key, len(got))
-		return nil
+		return held, 0, nil
 	}
 	if err := writeFilterStore(dir, m, files, old != nil); err != nil {
-		return p.refuse(RefuseFilter, "filter for %q: write the store: %v", key, err)
+		return 0, 0, p.refuse(RefuseFilter, "filter for %q: write the store: %v", key, err)
 	}
 	log.Printf("vmpool: filter for %q: %d new original(s) taken out; store %s holds %d file(s), %d credential(s) to broker",
 		key, fresh, dir, len(m.Files), len(m.Credentials))
-	return nil
+	return held, fresh, nil
+}
+
+// filteredLine is the one stdout line a filter Exec ends with, once its store is written: how many files the run's
+// store holds and how many this filter added. The harness reads it (sentry-filter.ts) to remember the run as
+// filtered when the store holds any file, and to filter again next turn when it holds none.
+func filteredLine(held, fresh int) []byte {
+	return []byte(fmt.Sprintf("filtered: %d held, %d new\n", held, fresh))
 }
 
 // filterStore is the store a guest's result makes for a run with no store yet: parseFilterResult, then

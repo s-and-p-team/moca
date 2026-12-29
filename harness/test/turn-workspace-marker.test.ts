@@ -117,6 +117,7 @@ vi.mock('../src/select-sandbox.js', async (importOriginal) => {
 
 const { executeTurn } = await import('../src/run-turn.js');
 const { WORKSPACE_MARKER, WORKSPACE_RESET_NOTE } = await import('../src/workspace-marker.js');
+const { filteredRuns } = await import('../src/sentry-filter.js');
 
 /** The reset note, as the custom message the model gets beside the prompt. */
 const NOTE = { customType: 'workspace_reset', content: WORKSPACE_RESET_NOTE, display: false };
@@ -227,6 +228,17 @@ describe('executeTurn: the workspace marker (#338)', () => {
     expect(t4.frames).toEqual([]);
     expect(prompts[3]).toBe('do the work');
     expect(notes[3]).toEqual([]);
+  });
+
+  it("a reset the marker finds forgets the run's filter (aiac-intent #280); an intact turn keeps it", async () => {
+    const t = bashTransport();
+    await turn(t);
+    filteredRuns.remember('sess-1', 'sbx-1');
+    await turn(t); // intact
+    expect(filteredRuns.has('sess-1', 'sbx-1')).toBe(true);
+    reclaim();
+    await turn(t); // reset
+    expect(filteredRuns.has('sess-1', 'sbx-1')).toBe(false);
   });
 
   it('a session from before this change (no record) is never reported on its first turn', async () => {

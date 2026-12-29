@@ -13,6 +13,13 @@ import { forLog } from './sandbox-affinity.js';
  * that already holds its stand-in keeps its stored original), so a lost marker costs one Exec that changes nothing,
  * never the originals.
  *
+ * Checking the marker is itself a whole Exec (a fresh microVM) per turn, so the harness also remembers, in this
+ * process, the runs it knows are filtered (FilteredRuns): a run whose filter left the run's store holding a file
+ * (the filter Exec's `filtered: <held> held, <new> new` line), or whose marker was seen. A remembered run's turn runs
+ * no Exec for the filter step. A filter that held nothing is not remembered, so a project seeded later is filtered
+ * on the next turn; a workspace reset forgets the run (run-turn.ts), and a harness restart forgets all of them (the
+ * next turn checks the marker again).
+ *
  * Fail closed: a filter that cannot be fetched or applied fails the turn (SentryFilterError), so no tool call runs
  * on a workspace that was not filtered. With Sentry off (SH_SENTRY_URL unset) nothing here runs.
  */
@@ -141,13 +148,68 @@ export function buildFilterMarkScript(dir: string): string {
   ].join('\n');
 }
 
-/** What filterWorkspace did. */
-export type FilterOutcome = 'already' | 'empty' | 'filtered';
+/** The line a filter Exec's stdout ends with (vmpool's filteredLine): the files the run's store holds, and the new ones. */
+const FILTERED_LINE = /^filtered: (\d+) held, (\d+) new$/m;
+
+/** A filter Exec's count, or undefined when its stdout carries none (a worker from before the count). */
+export function readFilteredCount(stdout: Buffer): { held: number; fresh: number } | undefined {
+  const m = FILTERED_LINE.exec(stdout.toString('utf8'));
+  return m ? { held: Number(m[1]), fresh: Number(m[2]) } : undefined;
+}
+
+/** How many runs FilteredRuns keeps; the oldest goes first (it only costs that run one marker check). */
+export const MAX_FILTERED_RUNS = 10_000;
 
 /**
- * The turn's filter step: nothing when the workspace carries the marker, else the session's filter fetched from
- * Sentry and, when it names any file, applied by one filter Exec; then the marker. Throws SentryFilterError on any
- * failure but the marker's own write (the next turn's filter then runs again and changes nothing).
+ * The runs this process knows are filtered: per session (the run's workspace key), the sandbox its workspace is on,
+ * so a session on another sandbox is checked again. Bounded, the least recently used dropped first, as the
+ * sessions' TaskDrops are.
+ */
+export class FilteredRuns {
+  private readonly runs = new Map<string, string>();
+  constructor(private readonly max = MAX_FILTERED_RUNS) {}
+
+  /** Whether the session's workspace on that sandbox is known to be filtered. */
+  has(sessionId: string, sandboxId: string): boolean {
+    const on = this.runs.get(sessionId);
+    if (on === undefined || on !== sandboxId) return false;
+    // Most recently used last, so the oldest is the first evicted.
+    this.runs.delete(sessionId);
+    this.runs.set(sessionId, on);
+    return true;
+  }
+
+  remember(sessionId: string, sandboxId: string): void {
+    this.runs.delete(sessionId);
+    if (this.runs.size >= this.max) {
+      const oldest = this.runs.keys().next().value;
+      if (oldest !== undefined) this.runs.delete(oldest);
+    }
+    this.runs.set(sessionId, sandboxId);
+  }
+
+  /** The session's workspace was reset (or re-seeded): its next turn checks the marker again. */
+  forget(sessionId: string): void {
+    this.runs.delete(sessionId);
+  }
+
+  get size(): number {
+    return this.runs.size;
+  }
+}
+
+/** This process's FilteredRuns. */
+export const filteredRuns = new FilteredRuns();
+
+/** What filterWorkspace did. `remembered`: the run is known filtered, and no Exec ran. */
+export type FilterOutcome = 'remembered' | 'already' | 'empty' | 'filtered';
+
+/**
+ * The turn's filter step: nothing when `run` says the run is known filtered (no Exec at all) or the workspace carries
+ * the marker, else the session's filter fetched from Sentry and, when it names any file, applied by one filter Exec;
+ * then the marker. With `run`, a marker seen or a filter whose store holds a file is remembered. Throws
+ * SentryFilterError on any failure but the marker's own write (the next turn's filter then runs again and changes
+ * nothing).
  */
 export async function filterWorkspace(
   transport: Pick<SandboxTransport, 'exec'>,
@@ -155,7 +217,9 @@ export async function filterWorkspace(
   sessionId: string,
   settings: SentrySettings,
   fetchImpl: typeof fetch = fetch,
+  run?: { runs: FilteredRuns; sandboxId: string },
 ): Promise<FilterOutcome> {
+  if (run?.runs.has(sessionId, run.sandboxId)) return 'remembered';
   const exec = async (what: string, ...args: Parameters<SandboxTransport['exec']>) => {
     try {
       return await transport.exec(...args);
@@ -168,7 +232,10 @@ export async function filterWorkspace(
   if (check.exitCode !== 0 || (seen !== 'filtered' && seen !== 'absent')) {
     throw new SentryFilterError(`marker check exited ${check.exitCode ?? 'none'}`);
   }
-  if (seen === 'filtered') return 'already';
+  if (seen === 'filtered') {
+    run?.runs.remember(sessionId, run.sandboxId);
+    return 'already';
+  }
 
   const spec = await fetchFilter(settings, sessionId, fetchImpl);
   if (spec.files.length > 0) {
@@ -178,6 +245,10 @@ export async function filterWorkspace(
       timeout: 120,
     });
     if (res.exitCode !== 0) throw new SentryFilterError(`filter exited ${res.exitCode ?? 'none'}`);
+    // Remembered only when the run's store holds a file: a filter that matched nothing is run again next turn, so a
+    // project seeded since is filtered.
+    if ((readFilteredCount(res.stdout)?.held ?? 0) > 0)
+      run?.runs.remember(sessionId, run.sandboxId);
   }
   try {
     const mark = await transport.exec(buildFilterMarkScript(dir), { timeout: 30 });
