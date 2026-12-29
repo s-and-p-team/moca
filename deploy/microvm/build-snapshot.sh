@@ -1372,11 +1372,17 @@ export HOME=$GUEST_HOME" "$STAGE/rootfs-tree/sbin/init"
   # (not the host's /etc) before mkfs. Appended, because the image may already carry an
   # /etc/gitconfig (the identity, see check_git_identity); the leading newline guards a
   # file that lacks a trailing one.
+  # safe.directory: a per-Exec command runs as root on the parked shell, while the workspace belongs to the
+  # exec user (uid 7000) that a scoped or lease command runs as. git refuses a repository its user does not
+  # own ("dubious ownership"), so without this a plain `git status` in the workspace fails as root, and the
+  # read-only rootfs leaves no way to add the exception from inside (aiac-intent #286).
   tree_write_target etc/gitconfig
   cat >>"$STAGE/rootfs-tree/etc/gitconfig" <<'GITCONFIG'
 
 [credential]
 	helper = "!f() { echo username=x-access-token; echo password=moca-placeholder; }; f"
+[safe]
+	directory = /workspace
 GITCONFIG
 
   [ -n "$EGRESS_CA" ] && install_egress_ca
